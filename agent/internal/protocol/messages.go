@@ -228,10 +228,27 @@ type Status struct {
 	ExitCode int `json:"exit_code,omitempty"`
 }
 
+// NodeUsage: A reading of the machine itself, whatever it is running. A figure the agent could not read is absent.
+type NodeUsage struct {
+	// Logical CPUs
+	Cpus int `json:"cpus,omitempty"`
+	// The one-minute load average, times 1000
+	Load1Milli       int `json:"load1_milli,omitempty"`
+	MemoryTotalBytes int `json:"memory_total_bytes,omitempty"`
+	// Memory that new work could have without anything being swapped out
+	MemoryAvailableBytes int `json:"memory_available_bytes,omitempty"`
+	// Size of the volume the agent keeps its VMs, images and caches on
+	DiskTotalBytes int `json:"disk_total_bytes,omitempty"`
+	// What is free on that volume to the agent's account
+	DiskFreeBytes int `json:"disk_free_bytes,omitempty"`
+}
+
 type Heartbeat struct {
 	Type string `json:"type"`
 	V    int    `json:"v"`
 	ID   string `json:"id"`
+	// How busy and how full the machine is. Sent with the first heartbeat of a connection and every few minutes after; empty in the others and from agents that do not measure it
+	Usage NodeUsage `json:"usage,omitempty"`
 }
 
 // Challenge: Sent by the control plane as soon as the socket opens.

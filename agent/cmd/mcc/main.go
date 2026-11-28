@@ -473,6 +473,7 @@ func run(args []string) error {
 		Log:           log,
 		Resources:     resources(policy),
 		SlotDir:       slotDir(dir, policy),
+		DataDir:       dir,
 	})
 	// The owner's way in: what the agent is doing, and `mcc drain`.
 	go func() {

@@ -188,10 +188,24 @@
       },
       "required": ["assignment_id", "state"]
     },
+    "NodeUsage": {
+      "type": "object",
+      "description": "A reading of the machine itself, whatever it is running. A figure the agent could not read is absent.",
+      "properties": {
+        "cpus": { "type": "integer", "description": "Logical CPUs" },
+        "load1_milli": { "type": "integer", "description": "The one-minute load average, times 1000" },
+        "memory_total_bytes": { "type": "integer" },
+        "memory_available_bytes": { "type": "integer", "description": "Memory that new work could have without anything being swapped out" },
+        "disk_total_bytes": { "type": "integer", "description": "Size of the volume the agent keeps its VMs, images and caches on" },
+        "disk_free_bytes": { "type": "integer", "description": "What is free on that volume to the agent's account" }
+      }
+    },
     "Heartbeat": {
       "type": "object",
       "x-message": "heartbeat",
-      "properties": {}
+      "properties": {
+        "usage": { "$ref": "#/$defs/NodeUsage", "description": "How busy and how full the machine is. Sent with the first heartbeat of a connection and every few minutes after; empty in the others and from agents that do not measure it" }
+      }
     },
 
     "Challenge": {
