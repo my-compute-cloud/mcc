@@ -642,8 +642,10 @@ refuses it. `cpus`, `memory_mb` and `disk_gb` do not apply.
 A task is a command you write in this host's policy and give a name. Someone with an API token
 for your account can then ask for it by that name
 ([operations.md](operations.md#running-tasks)), and that is all they can ask for: a request
-carries a task's name and values for its parameters, never a command. Tasks run on the host
-itself, so they need `host_tasks`, and they run as the account it names.
+carries a task's name, values for its parameters and perhaps input for it to read, never a
+command. Where a task runs is the pool's to say, as for any other work
+([below](#where-a-task-runs)): in a VM of the pool's image, or on the host itself, which needs
+`host_tasks` and runs it as the account that names.
 
 ```json
 "host_tasks": { "enabled": true, "user": "mcc-job", "dir": "/Users/mcc-job/work" },
@@ -663,6 +665,10 @@ itself, so they need `host_tasks`, and they run as the account it names.
 | `params` | none | The parameters a request may set, each with a pattern its value must match from start to end. A request that sets any other parameter is refused. A request may leave one out |
 | `timeout_seconds` | 3600 | The longest a run may last. A request can ask for less, not more |
 | `max_concurrent` | no limit of its own | Runs of this task at once. `host_tasks.max` still limits everything on the host together |
+| `stdin` | `false` | Let a request give the task input, which it reads on its standard input. Without it a request with input is refused |
+| `prepare` | none | A program this host runs before each run, to hand the task what a caller must not choose ([hooks](#hooks-around-a-task)) |
+| `finish` | none | A program this host runs after each run that started |
+| `hook_timeout_seconds` | 120 | The longest `prepare` or `finish` may run |
 
 A parameter reaches the command as the environment variable `MCC_PARAM_<NAME>`, and never
 becomes part of a command line, so a value cannot add an argument or a second command. What
@@ -676,9 +682,9 @@ A run gets `job-<assignment id>` in `host_tasks.dir` as its working directory, n
 free to work anywhere else its account can, which is the point of a task: your checkout, your
 toolchains, your devices. Cleanup is the same as for a job on the host.
 
-The host tells the control plane the names of its tasks, their time limits and
-`max_concurrent`, so that a task is only sent to a host that has it. It does not send the
-commands or the patterns. A run ends in one of these ways:
+The host tells the control plane the names of its tasks, their time limits, `max_concurrent`,
+and whether each reads input, so that a task is only sent to a host that has it. It does not send the commands, the patterns or
+anything about the hooks. A run ends in one of these ways:
 
 | Outcome | What the agent reports |
 |---|---|
@@ -687,6 +693,119 @@ commands or the patterns. A run ends in one of these ways:
 | It is cancelled, or the agent shuts down | `failed`, code `stopped` |
 | The task is not in the policy, or a parameter is not allowed | `failed`, code `refused_policy`; nothing runs |
 | No free slot, or `max_concurrent` reached | `failed`, code `refused_capacity`; nothing runs |
+| The request has input and the task has no `stdin` | `failed`, code `refused_policy`; nothing runs |
+| It is asked for on the host itself and the host has no `host_tasks` | `failed`, code `refused_policy`; nothing runs |
+| `prepare` fails, prints something that is not `KEY=value`, or runs past its limit | `failed`; nothing runs |
+
+### Where a task runs
+
+A task runs where the pool it is asked for through runs its work, like a job:
+
+| Pool | Where the task runs | What limits it |
+|---|---|---|
+| Has an image | In a VM made for the run from that image, deleted afterwards | VM slots: `max_vms`, `cpus`, `memory_mb`, network isolation |
+| Isolation `host` | On this host itself, as the `host_tasks` account | `host_tasks.max` |
+
+You declare a task once. The request names a pool and the task, and the scheduler places it
+on a host of that pool that has declared it and has room. `command` is a path wherever the
+task runs: in the image for a VM pool, on this host for a `host` pool. A task meant for both
+needs its program at the same path in both.
+
+Without `host_tasks` nothing runs on the host itself, a task included, whatever pool a
+request names: leave it off and your tasks run in VMs only. Unlike a script, a task is not in
+`allowed_workloads`: you wrote its command, so declaring it is the yes.
+
+```json
+"tasks": {
+  "agent": {
+    "command": ["/usr/local/bin/run-agent"],
+    "stdin": true,
+    "timeout_seconds": 14400
+  }
+}
+```
+
+### Input for a task
+
+With `"stdin": true` a request may carry input (`stdin_base64`, up to 256 KB), and the task
+reads it on its standard input. It gets exactly the bytes the caller sent. Nothing is added
+before or after them, nothing is trimmed, and nothing reads them as a command, a template or
+text in any encoding. What the input means is between the caller and your command: a prompt,
+a patch, a list of files. Input is not secret from this account: the control plane keeps it
+with the task.
+
+### Hooks around a task
+
+A task often needs something the caller must not be able to choose and the image should not
+hold: a credential, a licence file, a checkout. `prepare` and `finish` are programs of yours
+that this host runs around each run, on the host itself, as the agent's own account and with
+its environment, whether the task runs on the host or in a VM.
+
+```json
+"tasks": {
+  "agent": {
+    "command": ["/usr/local/bin/run-agent"],
+    "stdin": true,
+    "prepare": ["/etc/mcc/hooks/agent-credentials"],
+    "finish": ["/etc/mcc/hooks/agent-credentials"]
+  }
+}
+```
+
+**`prepare`** runs before the VM starts (or before the task's directory is made). What it
+gives the task:
+
+- Each `KEY=value` line it prints becomes an environment variable of the task. The value is
+  the rest of the line, as written. Names beginning `MCC_` are refused.
+- Each file it leaves in `$MCC_HOOK_DIR` is one the task finds in `$MCC_TASK_FILES`.
+
+If it exits other than 0, prints a line that is not `KEY=value`, or runs past
+`hook_timeout_seconds`, the task does not run. The control plane is told that the hook failed
+and how it ended, and nothing it printed; its last lines of standard error go to this host's
+agent log.
+
+**`finish`** runs after every run that `prepare` let start, however it ended, and after the
+VM is gone. `MCC_TASK_OUTCOME` is `finished`, `timeout`, `stopped` or `failed`, and
+`MCC_TASK_EXIT_CODE` is set when it finished. For a task in a VM, `$MCC_HOOK_DIR` is the same
+directory the task had as `$MCC_TASK_FILES`, with whatever the task wrote there: the way
+anything gets out of a VM before it is deleted. A task on the host gets a copy instead, in
+its own directory, and what it writes there goes with that directory; such a task has an
+account of its own to keep things in. The directory is deleted when `finish` returns.
+
+Both hooks are given `MCC_HOOK` (`prepare` or `finish`), `MCC_HOOK_DIR`, `MCC_TASK`,
+`MCC_TASK_ID`, `MCC_ASSIGNMENT_ID` and the request's `MCC_PARAM_<NAME>` values. They are not
+given the task's input.
+
+What `prepare` printed never becomes part of a command line or a process's environment on the
+host, where other accounts could read it. The agent writes it to a file in the hand-off
+directory, which the task's entry command reads and the agent removes before `finish` runs.
+In a VM the task's own account can read that file, as it can read its own environment.
+
+A hook that takes credentials from 1Password with a service account, gives the task a token
+and keeps a refreshed credential file:
+
+```sh
+#!/bin/sh
+set -eu
+# The service account's token is this host's own: a file only the agent's account reads.
+export OP_SERVICE_ACCOUNT_TOKEN="$(cat /etc/mcc/op-token)"
+case "$MCC_HOOK" in
+prepare)
+  echo "CLAUDE_CODE_OAUTH_TOKEN=$(op read 'op://Agents/claude/oauth-token')"
+  op read --out-file "$MCC_HOOK_DIR/auth.json" 'op://Agents/codex/auth.json' >/dev/null
+  ;;
+finish)
+  # The task may have refreshed it; the next run needs the new one.
+  [ -s "$MCC_HOOK_DIR/auth.json" ] && op item edit codex --vault Agents "auth.json[file]=$MCC_HOOK_DIR/auth.json" >/dev/null
+  ;;
+esac
+```
+
+The service account needs to read those items, and to write the one it puts back. A
+credential that is rewritten on use, like the second, belongs to one run at a time: give the
+task `"max_concurrent": 1`. Take the `op` commands as a sketch and check them against the
+version you have. Nothing here is specific to 1Password; a hook is any program that prints
+`KEY=value` lines.
 
 ### Scripts in VMs
 

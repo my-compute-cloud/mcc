@@ -98,11 +98,12 @@
     },
     "TaskCapacity": {
       "type": "object",
-      "description": "A task the host's owner has declared in its policy. The control plane sends a task only to hosts that list it.",
+      "description": "A task the host's owner has declared in its policy. The control plane sends a task only to hosts that list it. Where it runs, in a VM or on the host itself, is the pool's to say.",
       "properties": {
         "name": { "type": "string" },
         "timeout_seconds": { "type": "integer", "description": "The longest the owner lets it run" },
-        "max_concurrent": { "type": "integer", "description": "Most runs of it at once; 0 means only the host's slots limit them" }
+        "max_concurrent": { "type": "integer", "description": "Most runs of it at once; 0 means only the host's slots limit them" },
+        "stdin": { "type": "boolean", "description": "True if the task reads input a caller gives it. Absent or false means a request with input is refused" }
       },
       "required": ["name", "timeout_seconds"]
     },
@@ -114,10 +115,11 @@
         "runner_name": { "type": "string", "description": "github-runner only" },
         "jit_config": { "type": "string", "description": "github-runner only: GitHub just-in-time runner configuration, single use" },
         "idle_timeout_seconds": { "type": "integer", "description": "github-runner only: stop the work if the runner has not taken a job by then" },
-        "task": { "type": "string", "description": "task only: the name of a task declared in the host's policy" },
+        "task": { "type": "string", "description": "task only: the name of a task declared in the host's policy. It runs in a VM or on the host itself, as its pool says" },
         "params": { "type": "array", "items": { "$ref": "#/$defs/TaskParam" }, "description": "task only: values for the parameters the task declares" },
         "timeout_seconds": { "type": "integer", "description": "task and script: stop it after this long, if that is sooner than the owner's own limit" },
         "script": { "type": "string", "description": "script only: a shell script, run with bash inside the VM" },
+        "stdin_base64": { "type": "string", "description": "task only: bytes the caller wants the task to read on its standard input, in base64. The task gets exactly these bytes; nothing is added, trimmed or interpreted on the way" },
         "task_id": { "type": "string", "description": "task and script: the task's id in the control plane's API, which its output is asked for by on the host" },
         "store_output": { "type": "boolean", "description": "task and script: the tenant's plan keeps output, so the host may upload this run's when it ends, if its owner allows uploads" },
         "output_secret_hash": { "type": "string", "description": "task and script: SHA-256, in hex, of a secret the task's caller chose. The host gives the task's output to whoever shows that secret. The control plane never has the secret itself" }

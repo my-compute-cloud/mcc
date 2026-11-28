@@ -65,11 +65,11 @@ func TestAScriptIsRefusedUnlessTheOwnerAllowsScripts(t *testing.T) {
 	}{
 		{"by default", config.DefaultPolicy(), scriptStart("r1", "id"), "scripts are not allowed"},
 		{"empty", scriptPolicy(), scriptStart("r1", "  \n"), "script is empty"},
-		{"a declared task sent to a VM", scriptPolicy(), func() map[string]any {
+		{"a task the owner did not declare, sent to a VM", scriptPolicy(), func() map[string]any {
 			m := scriptStart("r1", "id")
 			m["workload"] = map[string]any{"kind": "task", "task": "build"}
 			return m
-		}(), "runs on the host itself"},
+		}(), "not declared"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

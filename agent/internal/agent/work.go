@@ -2,6 +2,7 @@ package agent
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/rand"
@@ -19,7 +20,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/my-compute-cloud/mcc/agent/internal/config"
 	"github.com/my-compute-cloud/mcc/agent/internal/executor"
+	"github.com/my-compute-cloud/mcc/agent/internal/executor/process"
 	"github.com/my-compute-cloud/mcc/agent/internal/protocol"
 	"github.com/my-compute-cloud/mcc/agent/internal/tasklog"
 )
@@ -239,7 +242,9 @@ func (c *cloud) policyCheck(m protocol.Start) (reason, code string) {
 			return "the script is empty", codeRefusedPolicy
 		}
 	case workloadTask:
-		return "a declared task runs on the host itself, not in a VM", codeRefusedPolicy
+		if reason, code := c.taskPolicyCheck(m.Workload); reason != "" {
+			return reason, code
+		}
 	default:
 		return fmt.Sprintf("unsupported workload %q", m.Workload.Kind), codeRefusedPolicy
 	}
@@ -270,7 +275,13 @@ func (c *cloud) hostPolicyCheck(m protocol.Start) (reason, code string) {
 		return "outside active hours", codeRefusedCapacity
 	}
 	if m.Workload.Kind == workloadTask {
-		return c.taskPolicyCheck(m.Workload)
+		if reason, code := c.taskPolicyCheck(m.Workload); reason != "" {
+			return reason, code
+		}
+		if c.hostRoom() <= 0 {
+			return "no free host slot", codeRefusedCapacity
+		}
+		return "", ""
 	}
 	if m.Workload.Kind == workloadScript {
 		return "a script runs only in a VM, never on the host itself", codeRefusedPolicy
@@ -306,9 +317,10 @@ func (c *cloud) hostPolicyCheck(m protocol.Start) (reason, code string) {
 	return "", ""
 }
 
-// taskPolicyCheck is the rest of hostPolicyCheck for a task. The control plane sends a name
-// and parameters; whether there is such a task, and what its parameters may be, is the owner's
-// policy alone.
+// taskPolicyCheck is what a task must pass wherever its pool runs it. The control plane sends a
+// name, parameters and perhaps input; whether there is such a task, what its parameters may be
+// and whether it reads input is the owner's policy alone. Room for it is the caller's to
+// check: a VM slot or a host slot.
 func (c *cloud) taskPolicyCheck(w protocol.Workload) (reason, code string) {
 	spec, ok := c.o.Policy.Tasks[w.Task]
 	if !ok {
@@ -321,8 +333,13 @@ func (c *cloud) taskPolicyCheck(w protocol.Workload) (reason, code string) {
 	if err != nil {
 		return fmt.Sprintf("task %s: %v", w.Task, err), codeRefusedPolicy
 	}
-	if c.hostRoom() <= 0 {
-		return "no free host slot", codeRefusedCapacity
+	if w.StdinBase64 != "" {
+		if !spec.Stdin {
+			return fmt.Sprintf("task %s takes no input (stdin in its policy)", w.Task), codeRefusedPolicy
+		}
+		if _, err := base64.StdEncoding.Strict().DecodeString(w.StdinBase64); err != nil {
+			return fmt.Sprintf("task %s: its input is not base64", w.Task), codeRefusedPolicy
+		}
 	}
 	if spec.MaxConcurrent > 0 && c.activeTask(w.Task) >= spec.MaxConcurrent {
 		return fmt.Sprintf("task %s already has %d runs, the most allowed", w.Task, spec.MaxConcurrent), codeRefusedCapacity
@@ -342,29 +359,63 @@ func taskParams(list []protocol.TaskParam) (map[string]string, error) {
 	return out, nil
 }
 
-// taskScript is the entry command of a task: the owner's command, each word quoted so that
-// the shell the executor runs passes it on exactly as written.
-func taskScript(command []string) string {
-	words := make([]string, len(command))
-	for i, w := range command {
-		words[i] = "'" + strings.ReplaceAll(w, "'", `'\''`) + "'"
+// taskCommand is what a task runs: its owner's command with the request's parameters in its
+// environment, reading the request's input if it has any. files is where the task finds the
+// hand-off directory, as the shell reads it.
+func taskCommand(m protocol.Workload, spec config.Task, hooks *taskHooks, files string) executor.Command {
+	params, _ := taskParams(m.Params)
+	env := []string{"MCC_TASK=" + m.Task}
+	for k, v := range params {
+		env = append(env, "MCC_PARAM_"+k+"="+v)
 	}
-	return "exec " + strings.Join(words, " ") + "\n"
+	slices.Sort(env)
+	if hooks.dir == "" {
+		files = ""
+	}
+	cmd := executor.Command{Script: taskEntry(spec, env, files)}
+	if m.StdinBase64 != "" {
+		// Checked when the start was admitted.
+		input, _ := base64.StdEncoding.Strict().DecodeString(m.StdinBase64)
+		cmd.Stdin = bytes.NewReader(input)
+	}
+	return cmd
+}
+
+// taskOutcome is how a task ended, in the words a finish hook is told.
+func (c *cloud) taskOutcome(as *assignment, ran bool) (string, int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	switch {
+	case as.code != "":
+		return as.code, 0
+	case ran:
+		return "finished", as.exitCode
+	}
+	return "failed", 0
 }
 
 // executeTask runs a declared task on the host itself, in a directory made for it and gone
 // afterwards. The run ends at the sooner of the owner's time limit and the request's.
 func (c *cloud) executeTask(ctx context.Context, as *assignment, m protocol.Start, lg *slog.Logger) (bool, string) {
 	spec := c.o.Policy.Tasks[m.Workload.Task]
-	params, _ := taskParams(m.Workload.Params)
-	env := []string{"MCC_TASK=" + m.Workload.Task}
-	for k, v := range params {
-		env = append(env, "MCC_PARAM_"+k+"="+v)
+	hooks, err := c.prepareTask(ctx, m, spec, lg)
+	started, ran := false, false
+	// Registered first, so it runs last: after the task's directory has gone.
+	defer func() {
+		outcome, code := c.taskOutcome(as, ran)
+		hooks.finish(started, outcome, code)
+	}()
+	if err != nil {
+		return false, err.Error()
 	}
-	slices.Sort(env)
+	opts := executor.StartOptions{}
+	if hooks.dir != "" {
+		// On the host the task gets a copy, in its own directory and its own account's hands.
+		opts.SharedDirs = map[string]executor.SharedDir{taskShare: {Path: hooks.dir}}
+	}
 
 	ex := c.o.HostExecutor
-	h, err := ex.Start(ctx, m.AssignmentID, protocol.ImageSpec{}, executor.StartOptions{})
+	h, err := ex.Start(ctx, m.AssignmentID, protocol.ImageSpec{}, opts)
 	defer func() {
 		stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
@@ -376,7 +427,10 @@ func (c *cloud) executeTask(ctx context.Context, as *assignment, m protocol.Star
 		return false, fmt.Sprintf("preparing the task's directory: %v", err)
 	}
 
-	return c.runToExit(ctx, as, m, lg, ex, h, executor.Command{Script: taskScript(spec.Command), Env: env}, spec.Timeout())
+	started = true
+	var reason string
+	ran, reason = c.runToExit(ctx, as, m, lg, ex, h, taskCommand(m.Workload, spec, hooks, `"$`+process.JobDirEnv+`/`+taskShare+`"`), spec.Timeout())
+	return ran, reason
 }
 
 // runToExit runs a task's or a script's command where the executor has made room for it, until
@@ -549,12 +603,12 @@ func (c *cloud) handleStart(ctx context.Context, m protocol.Start) {
 	as := &assignment{id: m.AssignmentID, state: protocol.AgentAssignmentStateStarting, cancel: cancel}
 	if m.Isolation == protocol.IsolationHost {
 		as.host = true
-		if m.Workload.Kind == workloadTask {
-			as.task = m.Workload.Task
-		}
 	} else {
 		as.platform = guestPlatform(m.Image)
 		as.script = m.Workload.Kind == workloadScript
+	}
+	if m.Workload.Kind == workloadTask {
+		as.task = m.Workload.Task
 	}
 	c.mu.Lock()
 	c.assignments[m.AssignmentID] = as
@@ -614,6 +668,8 @@ func (c *cloud) runAssignment(ctx context.Context, as *assignment, m protocol.St
 	var reason string
 	if as.task != "" {
 		lg = lg.With("task", as.task)
+	}
+	if as.task != "" && as.host {
 		ok, reason = c.executeTask(ctx, as, m, lg)
 	} else if as.host {
 		ok, reason = c.executeOnHost(ctx, as, m, lg)
@@ -679,6 +735,8 @@ func (c *cloud) executeOnHost(ctx context.Context, as *assignment, m protocol.St
 }
 
 func (c *cloud) execute(ctx context.Context, as *assignment, m protocol.Start, lg *slog.Logger) (bool, string) {
+	// taskRan tells a task's finish hook that the task started, and whether it ran to an exit.
+	taskRan := func(bool) {}
 
 	if !c.o.Executor.Ready(ctx, m.Image) {
 		lg.Info("preparing image before start")
@@ -700,6 +758,28 @@ func (c *cloud) execute(ctx context.Context, as *assignment, m protocol.Start, l
 		IsolateNetwork: c.o.Policy.NetworkIsolation() && c.isolationOK,
 	}
 	opts.SharedDirs = map[string]executor.SharedDir{}
+	// A task gets no runner and no job cache either: it gets what its owner's hooks hand it.
+	var spec config.Task
+	hooks := &taskHooks{}
+	if m.Workload.Kind == workloadTask {
+		spec = c.o.Policy.Tasks[m.Workload.Task]
+		var err error
+		hooks, err = c.prepareTask(ctx, m, spec, lg)
+		started, ran := false, false
+		// Registered before the VM's own cleanup, so it runs after the VM is gone and can no
+		// longer change what the finish hook reads.
+		defer func() {
+			outcome, code := c.taskOutcome(as, ran)
+			hooks.finish(started, outcome, code)
+		}()
+		if err != nil {
+			return false, err.Error()
+		}
+		if hooks.dir != "" {
+			opts.SharedDirs[taskShare] = executor.SharedDir{Path: hooks.dir, Writable: true}
+		}
+		taskRan = func(r bool) { started, ran = true, r }
+	}
 	if runner && c.o.Policy.SharedRunnerEnabled() && c.o.Runner != nil {
 		if dir := c.o.Runner.Current(guestPlatform(m.Image)); dir != "" {
 			opts.SharedDirs[runnerShare] = executor.SharedDir{Path: dir}
@@ -745,6 +825,13 @@ func (c *cloud) execute(ctx context.Context, as *assignment, m protocol.Start, l
 	}()
 	lg.Info("VM started", "vm", h.Name, "boot", time.Since(started).Round(time.Millisecond))
 
+	if m.Workload.Kind == workloadTask {
+		taskRan(false)
+		ran, reason := c.runToExit(ctx, as, m, lg, c.o.Executor, h,
+			taskCommand(m.Workload, spec, hooks, guestTaskFiles(guestPlatform(m.Image))), spec.Timeout())
+		taskRan(ran)
+		return ran, reason
+	}
 	if !runner {
 		return c.runToExit(ctx, as, m, lg, c.o.Executor, h,
 			executor.Command{Script: scriptEntry, Stdin: strings.NewReader(m.Workload.Script)}, c.o.Policy.ScriptTimeout())

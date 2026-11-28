@@ -121,13 +121,15 @@ type TaskParam struct {
 	Value string `json:"value"`
 }
 
-// TaskCapacity: A task the host's owner has declared in its policy. The control plane sends a task only to hosts that list it.
+// TaskCapacity: A task the host's owner has declared in its policy. The control plane sends a task only to hosts that list it. Where it runs, in a VM or on the host itself, is the pool's to say.
 type TaskCapacity struct {
 	Name string `json:"name"`
 	// The longest the owner lets it run
 	TimeoutSeconds int `json:"timeout_seconds"`
 	// Most runs of it at once; 0 means only the host's slots limit them
 	MaxConcurrent int `json:"max_concurrent,omitempty"`
+	// True if the task reads input a caller gives it. Absent or false means a request with input is refused
+	Stdin bool `json:"stdin,omitempty"`
 }
 
 // Workload: What to run. The agent maps kind to a fixed entry command, or for a task to the command its owner declared under that name. A script is the one free-form kind: it runs only inside a VM, and only on a host whose owner allows scripts.
@@ -139,7 +141,7 @@ type Workload struct {
 	JITConfig string `json:"jit_config,omitempty"`
 	// github-runner only: stop the work if the runner has not taken a job by then
 	IdleTimeoutSeconds int `json:"idle_timeout_seconds,omitempty"`
-	// task only: the name of a task declared in the host's policy
+	// task only: the name of a task declared in the host's policy. It runs in a VM or on the host itself, as its pool says
 	Task string `json:"task,omitempty"`
 	// task only: values for the parameters the task declares
 	Params []TaskParam `json:"params,omitempty"`
@@ -147,6 +149,8 @@ type Workload struct {
 	TimeoutSeconds int `json:"timeout_seconds,omitempty"`
 	// script only: a shell script, run with bash inside the VM
 	Script string `json:"script,omitempty"`
+	// task only: bytes the caller wants the task to read on its standard input, in base64. The task gets exactly these bytes; nothing is added, trimmed or interpreted on the way
+	StdinBase64 string `json:"stdin_base64,omitempty"`
 	// task and script: the task's id in the control plane's API, which its output is asked for by on the host
 	TaskID string `json:"task_id,omitempty"`
 	// task and script: the tenant's plan keeps output, so the host may upload this run's when it ends, if its owner allows uploads

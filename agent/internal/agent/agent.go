@@ -712,14 +712,11 @@ func (c *cloud) activeTask(name string) int {
 }
 
 // declaredTasks are the tasks the owner's policy declares, for the control plane to choose
-// hosts by. None on a host that runs no work itself.
+// hosts by. Whether one can run here on the host itself is in the host's slots, not here.
 func (c *cloud) declaredTasks() []protocol.TaskCapacity {
-	if c.hostSlots() == 0 {
-		return nil
-	}
 	var out []protocol.TaskCapacity
 	for name, t := range c.o.Policy.Tasks {
-		out = append(out, protocol.TaskCapacity{Name: name, TimeoutSeconds: int(t.Timeout() / time.Second), MaxConcurrent: t.MaxConcurrent})
+		out = append(out, protocol.TaskCapacity{Name: name, TimeoutSeconds: int(t.Timeout() / time.Second), MaxConcurrent: t.MaxConcurrent, Stdin: t.Stdin})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out

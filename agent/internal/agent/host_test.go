@@ -484,7 +484,8 @@ func TestTasksInPolicyAreChecked(t *testing.T) {
 	}
 	p := config.DefaultPolicy()
 	p.Tasks = map[string]config.Task{"build": ok}
-	if err := p.Validate(); err == nil || !strings.Contains(err.Error(), "host_tasks") {
+	// Declaring a task says nothing of where it runs: without host_tasks it runs in VMs only.
+	if err := p.Validate(); err != nil {
 		t.Errorf("tasks without host_tasks: %v", err)
 	}
 	p.HostTasks = config.HostTasks{Enabled: true, AllowSameUser: true}

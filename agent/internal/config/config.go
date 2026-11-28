@@ -145,7 +145,8 @@ type Policy struct {
 	HostTasks HostTasks `json:"host_tasks"`
 	// Tasks are commands the control plane may ask this host to run, by name. The owner writes
 	// each command here; a request can only choose one and give values for the parameters it
-	// declares. They run on the host itself, so they need host_tasks.
+	// declares. Where one runs is its pool's to say: in a VM of the pool's image, or on the host
+	// itself, which needs host_tasks.
 	Tasks map[string]Task `json:"tasks"`
 	// AllowedWorkloads are the kinds of work this host takes from the control plane:
 	// "github-runner", and "script", a shell script the caller wrote, which runs only inside a
@@ -228,7 +229,8 @@ func (o TaskOutput) validate() error {
 // Task is one command the owner lets the control plane ask for.
 type Task struct {
 	// Command is the program and its arguments, run as written: no shell reads it. The program
-	// is named by its full path.
+	// is named by its full path: a path in the pool's image when the task runs in a VM, and on
+	// this host when it runs on the host itself.
 	Command []string `json:"command"`
 	// Params are the parameters a request may set, each with the pattern its value must match
 	// in full. A request that sets anything else is refused. The command finds a value in the
@@ -236,10 +238,36 @@ type Task struct {
 	Params map[string]string `json:"params"`
 	// TimeoutSeconds is the longest it may run. Zero means an hour.
 	TimeoutSeconds int `json:"timeout_seconds"`
-	// MaxConcurrent is how many runs of it there may be at once. Zero means as many as
-	// host_tasks.max allows.
+	// MaxConcurrent is how many runs of it there may be at once. Zero means as many as the
+	// host's slots allow: its VM slots through a pool with an image, host_tasks.max otherwise.
 	MaxConcurrent int `json:"max_concurrent"`
+	// Stdin lets a request give the task input, which it reads on its standard input exactly
+	// as the caller sent it. False means a request with input is refused.
+	Stdin bool `json:"stdin"`
+	// Prepare is a program this host runs, as the agent's own account, before each run of the
+	// task: the place to fetch what the task needs and the caller must not choose, such as a
+	// credential from a password manager. Each KEY=value line it prints becomes an environment
+	// variable of the task, and each file it leaves in $MCC_HOOK_DIR is one the task finds in
+	// $MCC_TASK_FILES. If it fails the task does not run.
+	Prepare []string `json:"prepare"`
+	// Finish is a program this host runs, as the agent's own account, after each run that
+	// Prepare let start, however the run ended. It finds in $MCC_HOOK_DIR what the task left
+	// in $MCC_TASK_FILES (for a task in a VM), before both are deleted.
+	Finish []string `json:"finish"`
+	// HookTimeoutSeconds is the longest Prepare or Finish may run. Zero means two minutes.
+	HookTimeoutSeconds int `json:"hook_timeout_seconds"`
 }
+
+// HookTimeout is the longest one of the task's hooks may run.
+func (t Task) HookTimeout() time.Duration {
+	if t.HookTimeoutSeconds <= 0 {
+		return 2 * time.Minute
+	}
+	return time.Duration(t.HookTimeoutSeconds) * time.Second
+}
+
+// Hooks reports whether the task has a program the host runs around it.
+func (t Task) Hooks() bool { return len(t.Prepare) > 0 || len(t.Finish) > 0 }
 
 // WorkloadAllowed reports whether the owner lets this kind of work run here.
 func (p Policy) WorkloadAllowed(kind string) bool {
@@ -305,12 +333,25 @@ func (t Task) CheckParams(params map[string]string) error {
 }
 
 func (p Policy) validateTasks() error {
-	if len(p.Tasks) > 0 && !p.HostTasks.Enabled {
-		return fmt.Errorf("policy: tasks run on the host itself, so they need host_tasks")
-	}
 	for name, t := range p.Tasks {
 		if !taskName.MatchString(name) {
 			return fmt.Errorf("policy: tasks: %q is not a task name", name)
+		}
+		for hook, argv := range map[string][]string{"prepare": t.Prepare, "finish": t.Finish} {
+			if len(argv) == 0 {
+				continue
+			}
+			if !filepath.IsAbs(argv[0]) {
+				return fmt.Errorf("policy: tasks.%s.%s must start with the full path of a program", name, hook)
+			}
+			for _, arg := range argv {
+				if strings.ContainsRune(arg, 0) {
+					return fmt.Errorf("policy: tasks.%s.%s has an argument that cannot be passed to a program", name, hook)
+				}
+			}
+		}
+		if t.HookTimeoutSeconds < 0 {
+			return fmt.Errorf("policy: tasks.%s.hook_timeout_seconds must not be negative", name)
 		}
 		if len(t.Command) == 0 || !filepath.IsAbs(t.Command[0]) {
 			return fmt.Errorf("policy: tasks.%s.command must start with the full path of a program", name)
