@@ -233,6 +233,36 @@ The agent then logs each line a runner prints before it takes a job, among much 
 -v` does the same for one run. With the nix-darwin module, set
 `services.mcc-agent.policy.log_level = "debug"`.
 
+### Why a job was slow to start
+
+When a runner takes its job, the agent logs how long each stage on the way took, in
+milliseconds:
+
+```json
+{"msg":"runner took a job","assignment":"...","total_ms":21400,
+ "stage_ms":{"shares":230,"clone":70,"boot":9800,"runner_copy":300,"nix_setup":700,"runner_connect":6100,"job_wait":4200}}
+```
+
+| Stage | What the job waited for |
+| --- | --- |
+| `prepare` | Checking that the image is on the host. Long only when it had to be fetched |
+| `shares` | The job's cache and the copy of the host's Nix database |
+| `clone`, `boot` | A VM of its own, cloned from the image, and its start until it takes commands. `mount` follows in a Linux guest |
+| `runner_copy` | Copying the host's runner into the guest. Short when the image has the same runner already, which is then used as it is |
+| `nix_setup` | Pointing the guest's Nix at the host's store and the job's cache |
+| `runner_connect` | The runner starting and opening its session with GitHub |
+| `job_wait` | The runner listening, until GitHub hands it the job |
+
+The control plane keeps the same stages with the assignment's events, beside the times at
+which it made the assignment, sent it, and heard of the job being taken:
+
+```bash
+curl -H "Authorization: Bearer $MCC_API_TOKEN" https://api.mycompute.cloud/api/v1/assignments/$ASSIGNMENT/events
+```
+
+Before `assignment.pending` comes GitHub's own delay in telling the control plane of the job,
+and between `pending` and `sent` the making of the runner's registration with GitHub.
+
 To try a build of your own, the service does not have to be stopped. The agent that is
 running will become it:
 

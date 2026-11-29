@@ -520,6 +520,7 @@ func (c *cloud) executeInSlot(ctx context.Context, as *assignment, m protocol.St
 	w := c.a.warm
 	spec := c.vmSpec(m.Image)
 	started := time.Now()
+	as.tl.stage(stageStart)
 	var h executor.Handle
 	var slot string
 	if vm := w.take(ctx, spec, c.a.baseVersion(ctx, m.Image)); vm != nil {
@@ -536,6 +537,7 @@ func (c *cloud) executeInSlot(ctx context.Context, as *assignment, m protocol.St
 		}
 		lg.Info("VM started", "vm", h.Name, "boot", time.Since(started).Round(time.Millisecond))
 	}
+	as.tl.stage(stageShares)
 	// The VM first, then what goes back into the cache once nothing can write the slot any
 	// more, then the slot.
 	var giveBack func()
@@ -571,7 +573,7 @@ func (c *cloud) executeInSlot(ctx context.Context, as *assignment, m protocol.St
 			lg.Warn("running without the host's Nix store", "err", err)
 		}
 	}
-	return c.runRunner(ctx, as, m, lg, c.o.Executor, h, entryScript(m.Image), nil)
+	return c.runRunner(ctx, as, m, lg, c.o.Executor, h, entryScript(m.Image), nil, stageRunnerCopy)
 }
 
 // lineWriter keeps what is written to it in a lastLines, line by line.

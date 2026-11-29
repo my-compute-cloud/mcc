@@ -121,6 +121,14 @@ type TaskParam struct {
 	Value string `json:"value"`
 }
 
+// StageTiming: How long one stage of getting work started took on the host.
+type StageTiming struct {
+	// prepare, shares, clone, boot, runner_copy, nix_setup, runner_connect or job_wait; a host may send others
+	Stage string `json:"stage"`
+	// Its duration in milliseconds
+	Ms int `json:"ms"`
+}
+
 // TaskCapacity: A task the host's owner has declared in its policy. The control plane sends a task only to hosts that list it. Where it runs, in a VM or on the host itself, is the pool's to say.
 type TaskCapacity struct {
 	Name string `json:"name"`
@@ -226,6 +234,8 @@ type Status struct {
 	Code string `json:"code,omitempty"`
 	// A task's exit code, when it ran to an exit. Absent means 0
 	ExitCode int `json:"exit_code,omitempty"`
+	// The stages of the start that have ended so far, in order, for whoever asks why a job was slow to start. Sent with running and with the last status
+	Timings []StageTiming `json:"timings,omitempty"`
 }
 
 // NodeUsage: A reading of the machine itself, whatever it is running. A figure the agent could not read is absent.

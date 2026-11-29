@@ -96,6 +96,15 @@
       },
       "required": ["key", "value"]
     },
+    "StageTiming": {
+      "type": "object",
+      "description": "How long one stage of getting work started took on the host.",
+      "properties": {
+        "stage": { "type": "string", "description": "prepare, shares, clone, boot, runner_copy, nix_setup, runner_connect or job_wait; a host may send others" },
+        "ms": { "type": "integer", "description": "Its duration in milliseconds" }
+      },
+      "required": ["stage", "ms"]
+    },
     "TaskCapacity": {
       "type": "object",
       "description": "A task the host's owner has declared in its policy. The control plane sends a task only to hosts that list it. Where it runs, in a VM or on the host itself, is the pool's to say.",
@@ -184,7 +193,8 @@
         "state": { "$ref": "#/$defs/AgentAssignmentState" },
         "reason": { "type": "string" },
         "code": { "type": "string", "description": "Why it failed, for the control plane to act on: refused_policy (the host's own rules forbid it; trying again will not help), refused_capacity (no room just now), timeout (a task ran past its limit) or stopped (a task was stopped before it ended). Absent otherwise" },
-        "exit_code": { "type": "integer", "description": "A task's exit code, when it ran to an exit. Absent means 0" }
+        "exit_code": { "type": "integer", "description": "A task's exit code, when it ran to an exit. Absent means 0" },
+        "timings": { "type": "array", "items": { "$ref": "#/$defs/StageTiming" }, "description": "The stages of the start that have ended so far, in order, for whoever asks why a job was slow to start. Sent with running and with the last status" }
       },
       "required": ["assignment_id", "state"]
     },

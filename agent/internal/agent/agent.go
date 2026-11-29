@@ -127,6 +127,8 @@ type assignment struct {
 	stopReason string
 	// reported is false while a terminal state has not reached the control plane yet.
 	reported bool
+	// tl is how long each stage of its start took.
+	tl *timeline
 }
 
 // Agent is the one agent of a machine. What is true of the machine is here: how much runs at
@@ -598,6 +600,9 @@ func (c *cloud) setState(id string, s protocol.AgentAssignmentState, reason stri
 	st := &protocol.Status{Type: protocol.TypeStatus, AssignmentID: id, State: s, Reason: reason}
 	if isTerminal(s) {
 		st.Code, st.ExitCode = as.code, as.exitCode
+	}
+	if as.tl != nil && (isTerminal(s) || s == protocol.AgentAssignmentStateRunning) {
+		st.Timings = as.tl.list()
 	}
 	c.mu.Unlock()
 	delivered := c.send(st)

@@ -355,24 +355,40 @@ func (t *Tart) boot(ctx context.Context, name string, args ...string) error {
 
 	deadline := time.Now().Add(t.BootTimeout)
 	for {
-		probe, cancel := context.WithTimeout(ctx, 10*time.Second)
+		began := time.Now()
+		probe, cancel := context.WithTimeout(ctx, probeTimeout)
 		_, err := t.run(probe, "exec", name, "true")
 		cancel()
 		if err == nil {
 			return nil
 		}
+		// A probe that failed at once, because the VM is not up at all yet, is not repeated
+		// at once.
+		wait := time.NewTimer(probeInterval - time.Since(began))
 		select {
 		case <-exited:
+			wait.Stop()
 			return fmt.Errorf("vm exited during boot: %s", strings.TrimSpace(stderr.String()))
 		case <-ctx.Done():
+			wait.Stop()
 			return ctx.Err()
-		case <-time.After(2 * time.Second):
+		case <-wait.C:
 		}
 		if time.Now().After(deadline) {
 			return errors.New("guest agent did not respond; does the image include the Tart guest agent?")
 		}
 	}
 }
+
+// How the guest agent is waited for. A job waits with it, so the probes are short and follow
+// one another directly. A long probe is not a patient one: `tart exec` begun before the guest
+// agent listens retries on a schedule of its own, with growing gaps, and answers seconds after
+// a new probe would have. Measured on one host, a single probe left waiting answered after 25
+// to 29 seconds where probes of a second each answered after 21 to 24.
+const (
+	probeTimeout  = 1500 * time.Millisecond
+	probeInterval = 200 * time.Millisecond
+)
 
 // halt shuts a VM down, giving the guest the given seconds to do it cleanly.
 func (t *Tart) halt(ctx context.Context, name string, seconds int) {
@@ -403,6 +419,7 @@ func (t *Tart) Start(ctx context.Context, assignmentID string, image protocol.Im
 	if err := t.record(h.Name); err != nil {
 		return h, err
 	}
+	opts.BeginStage("clone")
 	if _, err := t.run(ctx, "clone", base, h.Name); err != nil {
 		t.forget(h.Name)
 		return h, err
@@ -441,11 +458,13 @@ func (t *Tart) Start(ctx context.Context, assignmentID string, image protocol.Im
 		}
 		args = append(args, dir)
 	}
+	opts.BeginStage("boot")
 	if err := t.boot(ctx, h.Name, args...); err != nil {
 		_ = t.Stop(context.Background(), h)
 		return h, err
 	}
 	if image.Platform == "linux" && len(names) > 0 {
+		opts.BeginStage("mount")
 		if err := t.mountShares(ctx, h); err != nil {
 			_ = t.Stop(context.Background(), h)
 			return h, err

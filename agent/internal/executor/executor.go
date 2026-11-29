@@ -42,6 +42,16 @@ type StartOptions struct {
 	// KeptDirs are directories that outlive the work, for an executor that runs work on the
 	// host itself. A VM has nothing of the kind.
 	KeptDirs []KeptDir
+	// Stage, if set, is called with a stage's name as the executor begins each stage of the
+	// start (clone, boot), so that a slow start can be traced to one of them.
+	Stage func(name string)
+}
+
+// BeginStage tells whoever asked that a stage of the start begins.
+func (o StartOptions) BeginStage(name string) {
+	if o.Stage != nil {
+		o.Stage(name)
+	}
 }
 
 // KeptDir is a directory work finds where it left it last time: checkouts and build output

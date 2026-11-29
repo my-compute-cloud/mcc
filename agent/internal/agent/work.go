@@ -41,6 +41,20 @@ const runnerShare = "mcc-runner"
 // cacheShare is the share name of the job's cache directory, when the owner provides one.
 const cacheShare = "mcc-cache"
 
+// sameRunner is a shell function for the entry commands: whether two runner directories hold
+// the very same build of the runner, judged by the runner's own programs, which differ from
+// one release to the next. An image that already has the build the host offers runs its own:
+// copying the host's through the share, some eleven thousand files, took seven seconds of a
+// job's wait, for a runner no different from the one already there.
+const sameRunner = `mcc_same_runner() {
+  local f
+  [ -x "$2/run.sh" ] || return 1
+  for f in bin/Runner.Listener bin/Runner.Listener.dll bin/Runner.Worker.dll bin/Runner.Common.dll bin/Runner.Sdk.dll; do
+    cmp -s "$1/$f" "$2/$f" || return 1
+  done
+}
+`
+
 // slotShare is the share name of a VM's slot: an empty directory the VM is booted with, which
 // the agent fills for the job once it has one (warm.go). In it, slotCache is the job's cache
 // and slotNixState the copy of the host's Nix database.
@@ -65,7 +79,7 @@ const copyRunner = `    rm -rf "$RUNNER.mcc"
 const warmUpScript = `set -euo pipefail
 SHARED="/Volumes/My Shared Files/` + runnerShare + `"
 RUNNER="$HOME/actions-runner"
-if [ -x "$SHARED/run.sh" ]; then
+` + sameRunner + `if [ -x "$SHARED/run.sh" ] && ! mcc_same_runner "$SHARED" "$RUNNER"; then
 ` + copyRunner + `  touch "$RUNNER.mcc/` + runnerCopied + `"
 fi
 `
@@ -78,7 +92,7 @@ SHARES="/Volumes/My Shared Files"
 SHARES_URL="/Volumes/My%20Shared%20Files"
 SHARED="$SHARES/` + runnerShare + `"
 RUNNER="$HOME/actions-runner"
-if [ -x "$SHARED/run.sh" ]; then
+` + sameRunner + `if [ -x "$SHARED/run.sh" ] && ! mcc_same_runner "$SHARED" "$RUNNER"; then
   # A VM booted before its job has had the runner copied in already (warmUpScript).
   if [ ! -e "$RUNNER.mcc/` + runnerCopied + `" ]; then
 ` + copyRunner + `  fi
@@ -102,9 +116,11 @@ if [ -d "$CACHE" ]; then
   ln -sfn "$CACHE" "$HOME/.mcc-cache"
   export MCC_CACHE_DIR="$HOME/.mcc-cache"
 fi
+echo "` + stageMarker + stageNixSetup + `"
 ` + nixSetup + `if [ -r /etc/mcc/job-env ]; then
   . /etc/mcc/job-env
 fi
+echo "` + stageMarker + stageRunnerConnect + `"
 cd "$RUNNER"
 # Not exec: when the job has ended, what it fetched is kept for the next one.
 rc=0
@@ -118,7 +134,7 @@ const githubRunnerScriptLinux = `set -euo pipefail
 IFS= read -r JIT
 SHARES="` + executor.LinuxSharesDir + `"
 RUNNER="$HOME/actions-runner"
-if [ -x "$SHARES/` + runnerShare + `/run.sh" ]; then
+` + sameRunner + `if [ -x "$SHARES/` + runnerShare + `/run.sh" ] && ! mcc_same_runner "$SHARES/` + runnerShare + `" "$RUNNER"; then
   rm -rf "$RUNNER.mcc"
   cp -R "$SHARES/` + runnerShare + `" "$RUNNER.mcc"
   RUNNER="$RUNNER.mcc"
@@ -130,9 +146,11 @@ fi
 SHARES_URL="$SHARES"
 NIX_STATE="$SHARES/` + nixStateShare + `"
 NIX_STATE_URL="$SHARES_URL/` + nixStateShare + `"
+echo "` + stageMarker + stageNixSetup + `"
 ` + nixSetup + `if [ -r /etc/mcc/job-env ]; then
   . /etc/mcc/job-env
 fi
+echo "` + stageMarker + stageRunnerConnect + `"
 cd "$RUNNER"
 # Not exec: when the job has ended, what it fetched is kept for the next one.
 rc=0
@@ -600,7 +618,7 @@ func (c *cloud) handleStart(ctx context.Context, m protocol.Start) {
 	}
 
 	wctx, cancel := context.WithCancel(ctx)
-	as := &assignment{id: m.AssignmentID, state: protocol.AgentAssignmentStateStarting, cancel: cancel}
+	as := &assignment{id: m.AssignmentID, state: protocol.AgentAssignmentStateStarting, cancel: cancel, tl: newTimeline()}
 	if m.Isolation == protocol.IsolationHost {
 		as.host = true
 	} else {
@@ -707,6 +725,7 @@ func (c *cloud) executeOnHost(ctx context.Context, as *assignment, m protocol.St
 		}}
 	}
 	var env []string
+	as.tl.stage(stageShares)
 	if c.o.Cache != nil {
 		if dir, release, err := c.jobCache(m); err != nil {
 			lg.Warn("running without a cache", "err", err)
@@ -718,6 +737,7 @@ func (c *cloud) executeOnHost(ctx context.Context, as *assignment, m protocol.St
 			}()
 		}
 	}
+	as.tl.stage(stageRunnerCopy)
 	h, err := ex.Start(ctx, m.AssignmentID, protocol.ImageSpec{}, opts)
 	defer func() {
 		stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -731,13 +751,14 @@ func (c *cloud) executeOnHost(ctx context.Context, as *assignment, m protocol.St
 	if err != nil {
 		return false, fmt.Sprintf("preparing the work's directory: %v", err)
 	}
-	return c.runRunner(ctx, as, m, lg, ex, h, hostRunnerScript, env)
+	return c.runRunner(ctx, as, m, lg, ex, h, hostRunnerScript, env, stageRunnerConnect)
 }
 
 func (c *cloud) execute(ctx context.Context, as *assignment, m protocol.Start, lg *slog.Logger) (bool, string) {
 	// taskRan tells a task's finish hook that the task started, and whether it ran to an exit.
 	taskRan := func(bool) {}
 
+	as.tl.stage(stagePrepare)
 	if !c.o.Executor.Ready(ctx, m.Image) {
 		lg.Info("preparing image before start")
 		if err := c.o.Executor.Prepare(ctx, m.Image); err != nil {
@@ -758,6 +779,8 @@ func (c *cloud) execute(ctx context.Context, as *assignment, m protocol.Start, l
 		IsolateNetwork: c.o.Policy.NetworkIsolation() && c.isolationOK,
 	}
 	opts.SharedDirs = map[string]executor.SharedDir{}
+	opts.Stage = as.tl.stage
+	as.tl.stage(stageShares)
 	// A task gets no runner and no job cache either: it gets what its owner's hooks hand it.
 	var spec config.Task
 	hooks := &taskHooks{}
@@ -810,7 +833,9 @@ func (c *cloud) execute(ctx context.Context, as *assignment, m protocol.Start, l
 		}
 	}
 	started := time.Now()
+	as.tl.stage(stageStart)
 	h, err := c.o.Executor.Start(ctx, m.AssignmentID, m.Image, opts)
+	as.tl.stage("")
 	if err != nil {
 		return false, fmt.Sprintf("starting VM: %v", err)
 	}
@@ -836,12 +861,13 @@ func (c *cloud) execute(ctx context.Context, as *assignment, m protocol.Start, l
 		return c.runToExit(ctx, as, m, lg, c.o.Executor, h,
 			executor.Command{Script: scriptEntry, Stdin: strings.NewReader(m.Workload.Script)}, c.o.Policy.ScriptTimeout())
 	}
-	return c.runRunner(ctx, as, m, lg, c.o.Executor, h, entryScript(m.Image), nil)
+	return c.runRunner(ctx, as, m, lg, c.o.Executor, h, entryScript(m.Image), nil, stageRunnerCopy)
 }
 
 // runRunner runs the runner's entry command where the executor has made room for it, and
-// watches its output for the job being taken.
-func (c *cloud) runRunner(ctx context.Context, as *assignment, m protocol.Start, lg *slog.Logger, ex executor.Executor, h executor.Handle, script string, env []string) (bool, string) {
+// watches its output for the job being taken, and until then for the stages on the way to it.
+// first is the stage the entry command begins with.
+func (c *cloud) runRunner(ctx context.Context, as *assignment, m protocol.Start, lg *slog.Logger, ex executor.Executor, h executor.Handle, script string, env []string, first string) (bool, string) {
 	var busy atomic.Bool
 	// What the runner said last before any job, kept to explain a runner that never took one.
 	var last lastLines
@@ -854,9 +880,17 @@ func (c *cloud) runRunner(ctx context.Context, as *assignment, m protocol.Start,
 		for sc.Scan() {
 			line := sc.Text()
 			if strings.Contains(line, jobTakenMarker) && !busy.Swap(true) {
-				lg.Info("runner took a job")
+				as.tl.stage("")
+				lg.Info("runner took a job", as.tl.attrs()...)
 			}
 			if !busy.Load() {
+				if name, ok := strings.CutPrefix(line, stageMarker); ok && stageName.MatchString(name) {
+					as.tl.stage(name)
+					continue
+				}
+				if strings.Contains(line, listeningMarker) {
+					as.tl.stage(stageJobWait)
+				}
 				last.add(line)
 			}
 			lg.Debug("runner", "line", line)
@@ -879,6 +913,7 @@ func (c *cloud) runRunner(ctx context.Context, as *assignment, m protocol.Start,
 	}
 
 	c.setState(as.id, protocol.AgentAssignmentStateRunning, "")
+	as.tl.stage(first)
 	code, err := ex.Exec(ctx, h, executor.Command{
 		Script: script,
 		Env:    env,
@@ -887,6 +922,7 @@ func (c *cloud) runRunner(ctx context.Context, as *assignment, m protocol.Start,
 	})
 	pw.Close()
 	<-read
+	as.tl.stage("")
 
 	switch {
 	case c.stopReason(as) != "":
@@ -897,7 +933,7 @@ func (c *cloud) runRunner(ctx context.Context, as *assignment, m protocol.Start,
 		// Nothing of a job's is in this: no job was taken. It is the runner's own words, and
 		// without them the failure says nothing anyone can act on.
 		said := last.String()
-		lg.Warn("the runner exited before taking a job", "code", code, "said", said)
+		lg.Warn("the runner exited before taking a job", append([]any{"code", code, "said", said}, as.tl.attrs()...)...)
 		if said == "" {
 			return false, fmt.Sprintf("runner exited with code %d before taking a job", code)
 		}

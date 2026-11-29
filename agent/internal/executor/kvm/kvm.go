@@ -435,7 +435,8 @@ func (k *KVM) boot(ctx context.Context, s bootSpec) error {
 			return fmt.Errorf("the VM exited during boot: %s", executor.LastLines(readFile(filepath.Join(dir, "qemu.log")), 3))
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(2 * time.Second):
+		// Short: a job waits for this, and a refused connection costs next to nothing.
+		case <-time.After(500 * time.Millisecond):
 		}
 		if time.Now().After(deadline) {
 			return errors.New("the VM did not accept the host's SSH key; was the image built for Linux hosts?")
@@ -594,8 +595,10 @@ func (k *KVM) Start(ctx context.Context, assignmentID string, image protocol.Ima
 	if want := int64(opts.Resources.DiskGB) << 30; want > info.DiskBytes {
 		create = append(create, fmt.Sprintf("%dG", opts.Resources.DiskGB))
 	}
+	opts.BeginStage("clone")
 	_, err = k.run(ctx, k.Tools.QEMUImg, create...)
 	if err == nil {
+		opts.BeginStage("boot")
 		err = k.boot(ctx, bootSpec{
 			name:       h.Name,
 			disk:       overlay,

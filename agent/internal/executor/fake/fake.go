@@ -36,6 +36,10 @@ type Fake struct {
 	FailStart error
 	// Block makes Exec wait until its context ends.
 	Block bool
+	// Says are lines Exec prints before any job, and Pace is the pause after each of them and
+	// after each stage of Start.
+	Says []string
+	Pace time.Duration
 	// Late makes it an executor whose macOS guests see what the host puts in a share after
 	// boot (executor.LateShares), as Tart's do.
 	Late bool
@@ -89,6 +93,10 @@ func (f *Fake) Start(ctx context.Context, id string, image protocol.ImageSpec, o
 	if !f.prepared[image.Source] {
 		return h, fmt.Errorf("image %s not prepared", image.Name)
 	}
+	opts.BeginStage("clone")
+	time.Sleep(f.Pace)
+	opts.BeginStage("boot")
+	time.Sleep(f.Pace)
 	f.vms[id] = h
 	f.Started = append(f.Started, id)
 	return h, nil
@@ -109,6 +117,11 @@ func (f *Fake) Exec(ctx context.Context, h executor.Handle, c executor.Command) 
 	if out == nil {
 		out = io.Discard
 	}
+	for _, line := range f.Says {
+		time.Sleep(f.Pace)
+		fmt.Fprintln(out, line)
+	}
+	time.Sleep(f.Pace)
 	f.mu.Lock()
 	during := f.During
 	f.mu.Unlock()
