@@ -43,6 +43,7 @@ import (
 	"github.com/my-compute-cloud/mcc/agent/internal/executor/process"
 	"github.com/my-compute-cloud/mcc/agent/internal/executor/tart"
 	"github.com/my-compute-cloud/mcc/agent/internal/identity"
+	"github.com/my-compute-cloud/mcc/agent/internal/programtask"
 	"github.com/my-compute-cloud/mcc/agent/internal/runnerbin"
 	"github.com/my-compute-cloud/mcc/agent/internal/tasklog"
 )
@@ -57,6 +58,10 @@ func main() {
 		err = enroll(os.Args[2:])
 	case "run":
 		err = run(os.Args[2:])
+	case "task-worker":
+		err = taskWorker(os.Args[2:])
+	case "task-watchdog":
+		err = programtask.WatchGroup()
 	case "policy":
 		if len(os.Args) > 2 && os.Args[2] == "check" {
 			err = policyCheck(os.Args[3:])
@@ -121,6 +126,8 @@ This machine, as a host:
   use PATH [--debug] | use --installed   run another build of the agent in the service's place
   policy [check [FILE]] [--cloud NAME]   what this host allows, or allows one cloud
   run                                    connect and run work (normally as a service)
+  task-worker --config FILE --target NAME [--cloud NAME]
+                                         handle one program task on this enrollment
   logs [-f] TASK                         what a task printed
   pin                                    where this host serves output, and its key's pin
   version

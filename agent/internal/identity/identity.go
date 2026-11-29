@@ -78,3 +78,9 @@ func (i *Identity) SignUpload(timestamp, hostID, taskID, sha256Hex string) strin
 	msg := []byte("mcc-upload\n" + timestamp + "\n" + hostID + "\n" + taskID + "\n" + sha256Hex)
 	return base64.StdEncoding.EncodeToString(ed25519.Sign(i.priv, msg))
 }
+
+// SignTask authenticates an outbound claim or terminal report.
+func (i *Identity) SignTask(timestamp, hostID, path, sha256Hex string) string {
+	msg := []byte("mcc-task-v1\n" + timestamp + "\n" + hostID + "\n" + path + "\n" + sha256Hex)
+	return base64.StdEncoding.EncodeToString(ed25519.Sign(i.priv, msg))
+}
