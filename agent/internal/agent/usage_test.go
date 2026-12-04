@@ -1,26 +1,63 @@
 package agent
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestAMachineSaysHowBusyAndHowFullItIs(t *testing.T) {
-	u := nodeUsage(t.TempDir())
+	dir := t.TempDir()
+	u := nodeUsage(usageVolume{"data", dir}, usageVolume{"cache", dir})
 	if u.Cpus < 1 {
 		t.Errorf("cpus = %d", u.Cpus)
 	}
 	if u.MemoryTotalBytes <= 0 || u.MemoryAvailableBytes <= 0 || u.MemoryAvailableBytes > u.MemoryTotalBytes {
 		t.Errorf("memory: %d available of %d", u.MemoryAvailableBytes, u.MemoryTotalBytes)
 	}
-	if u.DiskTotalBytes <= 0 || u.DiskFreeBytes <= 0 || u.DiskFreeBytes > u.DiskTotalBytes {
-		t.Errorf("disk: %d free of %d", u.DiskFreeBytes, u.DiskTotalBytes)
+	if u.SwapUsedBytes > u.SwapTotalBytes {
+		t.Errorf("swap: %d used of %d", u.SwapUsedBytes, u.SwapTotalBytes)
+	}
+	// Two directories on one volume are that volume once, used for both.
+	if len(u.Volumes) != 1 {
+		t.Fatalf("volumes = %+v", u.Volumes)
+	}
+	v := u.Volumes[0]
+	if len(v.Uses) != 2 || v.Uses[0] != "data" || v.Uses[1] != "cache" {
+		t.Errorf("uses = %v", v.Uses)
+	}
+	if v.TotalBytes <= 0 || v.FreeBytes <= 0 || v.FreeBytes > v.TotalBytes {
+		t.Errorf("disk: %d free of %d", v.FreeBytes, v.TotalBytes)
 	}
 	if _, ok := loadAverage(); !ok {
 		t.Error("the load average could not be read")
 	}
 }
 
+func TestCPUTimeOnlyGrows(t *testing.T) {
+	first := cpuTimes()
+	if len(first) < 4 {
+		t.Fatalf("cpu = %+v", first)
+	}
+	// Some work, so that some time passes on a CPU.
+	deadline := time.Now().Add(50 * time.Millisecond)
+	for time.Now().Before(deadline) {
+	}
+	second := cpuTimes()
+	var before, after int
+	for i := range first {
+		if first[i].Mode != second[i].Mode || second[i].Milliseconds < first[i].Milliseconds {
+			t.Errorf("%+v then %+v", first[i], second[i])
+		}
+		before += first[i].Milliseconds
+		after += second[i].Milliseconds
+	}
+	if after <= before {
+		t.Errorf("no CPU time passed: %d then %d", before, after)
+	}
+}
+
 func TestWithNoDirectoryNothingIsSaidOfTheDisk(t *testing.T) {
-	u := nodeUsage("")
-	if u.DiskTotalBytes != 0 || u.DiskFreeBytes != 0 {
-		t.Errorf("disk: %d free of %d", u.DiskFreeBytes, u.DiskTotalBytes)
+	if u := nodeUsage(usageVolume{"data", ""}); len(u.Volumes) != 0 {
+		t.Errorf("volumes = %+v", u.Volumes)
 	}
 }

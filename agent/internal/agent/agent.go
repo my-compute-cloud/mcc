@@ -91,9 +91,10 @@ type Options struct {
 	// SlotDir holds the slots of VMs that are booted before their job (warm.go), on the volume
 	// of the job caches. Empty boots each VM for its job, with its shares then.
 	SlotDir string
-	// DataDir is a directory on the volume the agent keeps its VMs, images and caches on, for
-	// saying how full that volume is. Empty says nothing of the disk.
-	DataDir string
+	// DataDir is a directory on the volume the agent keeps its VMs and images on, and CacheDir
+	// the one its owner put job caches in, for saying how full those volumes are. Empty says
+	// nothing of that volume.
+	DataDir, CacheDir string
 	// TaskOutput keeps what tasks print. Nil keeps nothing.
 	TaskOutput *tasklog.Store
 	// OutputAddress and OutputPin are where callers on other machines read a task's output
@@ -488,7 +489,7 @@ func (c *cloud) heartbeat(ctx context.Context, every time.Duration) {
 	t := time.NewTicker(every)
 	defer t.Stop()
 	lastActive := c.o.Policy.Active(c.o.Now())
-	// The first heartbeat of a connection says how the machine is, and one every few minutes
+	// The first heartbeat of a connection says how the machine is, and one about every minute
 	// after. The rest only keep the connection alive.
 	var measured time.Time
 	for {
@@ -499,7 +500,7 @@ func (c *cloud) heartbeat(ctx context.Context, every time.Duration) {
 			beat := &protocol.Heartbeat{Type: protocol.TypeHeartbeat}
 			if time.Since(measured) >= usageEvery {
 				measured = time.Now()
-				beat.Usage = nodeUsage(c.o.DataDir)
+				beat.Usage = nodeUsage(usageVolume{"data", c.o.DataDir}, usageVolume{"cache", c.o.CacheDir})
 			}
 			c.send(beat)
 			// Re-announce capacity when active hours start or end.

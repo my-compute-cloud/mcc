@@ -1,11 +1,11 @@
 package agent
 
 import (
-	"bufio"
-	"bytes"
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/my-compute-cloud/mcc/agent/internal/protocol"
 )
 
 func loadAverage() (float64, bool) {
@@ -18,28 +18,22 @@ func loadAverage() (float64, bool) {
 	return load, err == nil
 }
 
-// memory reads the machine's memory and how much of it new work could have, in bytes.
-func memory() (total, available uint64) {
-	b, err := os.ReadFile("/proc/meminfo")
+// memory reads the machine's memory and how much of it new work could have, in bytes, its
+// swap, and how long work has waited for memory.
+func memory() (m memoryReading) {
+	if b, err := os.ReadFile("/proc/meminfo"); err == nil {
+		m = parseMeminfo(b)
+	}
+	if b, err := os.ReadFile("/proc/pressure/memory"); err == nil {
+		m.stallMs, _ = parsePressure(b)
+	}
+	return m
+}
+
+func cpuTimes() []protocol.CpuTime {
+	b, err := os.ReadFile("/proc/stat")
 	if err != nil {
-		return 0, 0
+		return nil
 	}
-	sc := bufio.NewScanner(bytes.NewReader(b))
-	for sc.Scan() {
-		f := strings.Fields(sc.Text())
-		if len(f) < 2 {
-			continue
-		}
-		kb, err := strconv.ParseUint(f[1], 10, 64)
-		if err != nil {
-			continue
-		}
-		switch f[0] {
-		case "MemTotal:":
-			total = kb * 1024
-		case "MemAvailable:":
-			available = kb * 1024
-		}
-	}
-	return total, available
+	return parseStat(b)
 }

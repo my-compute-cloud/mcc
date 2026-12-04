@@ -199,23 +199,46 @@
       },
       "required": ["assignment_id", "state"]
     },
+    "CpuTime": {
+      "type": "object",
+      "description": "Time the machine's CPUs have spent in one mode since it started, summed over all of them. It only grows, until the machine restarts.",
+      "properties": {
+        "mode": { "type": "string", "description": "user, nice, system, idle, iowait, irq, softirq or steal, as the system counts them" },
+        "milliseconds": { "type": "integer" }
+      },
+      "required": ["mode", "milliseconds"]
+    },
+    "VolumeUsage": {
+      "type": "object",
+      "description": "One volume the agent keeps things on, and what it keeps there.",
+      "properties": {
+        "uses": { "type": "array", "items": { "type": "string" }, "description": "What the agent keeps on it: data (its VMs and images) and cache (job caches, where its owner put them elsewhere)" },
+        "total_bytes": { "type": "integer" },
+        "free_bytes": { "type": "integer", "description": "What is free to the agent's account" }
+      },
+      "required": ["uses", "total_bytes", "free_bytes"]
+    },
     "NodeUsage": {
       "type": "object",
-      "description": "A reading of the machine itself, whatever it is running. A figure the agent could not read is absent.",
+      "description": "A reading of the machine itself, whatever it is running. Counters are since the machine started; a figure the agent could not read is absent.",
       "properties": {
         "cpus": { "type": "integer", "description": "Logical CPUs" },
         "load1_milli": { "type": "integer", "description": "The one-minute load average, times 1000" },
+        "cpu": { "type": "array", "items": { "$ref": "#/$defs/CpuTime" }, "description": "CPU time by mode, a counter" },
         "memory_total_bytes": { "type": "integer" },
         "memory_available_bytes": { "type": "integer", "description": "Memory that new work could have without anything being swapped out" },
-        "disk_total_bytes": { "type": "integer", "description": "Size of the volume the agent keeps its VMs, images and caches on" },
-        "disk_free_bytes": { "type": "integer", "description": "What is free on that volume to the agent's account" }
+        "swap_total_bytes": { "type": "integer" },
+        "swap_used_bytes": { "type": "integer" },
+        "memory_pressure": { "type": "string", "enum": ["normal", "warning", "critical"], "description": "The system's own word on how short of memory it is, where it gives one (macOS)" },
+        "memory_stall_milliseconds": { "type": "integer", "description": "Time some work waited for memory, a counter, where the system counts it (Linux pressure stall information)" },
+        "volumes": { "type": "array", "items": { "$ref": "#/$defs/VolumeUsage" }, "description": "The volumes the agent keeps its VMs, images and caches on, each once" }
       }
     },
     "Heartbeat": {
       "type": "object",
       "x-message": "heartbeat",
       "properties": {
-        "usage": { "$ref": "#/$defs/NodeUsage", "description": "How busy and how full the machine is. Sent with the first heartbeat of a connection and every few minutes after; empty in the others and from agents that do not measure it" }
+        "usage": { "$ref": "#/$defs/NodeUsage", "description": "How busy and how full the machine is. Sent with the first heartbeat of a connection and about once a minute after; empty in the others and from agents that do not measure it" }
       }
     },
 

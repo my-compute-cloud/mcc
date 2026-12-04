@@ -2,8 +2,12 @@ package agent
 
 import (
 	"encoding/binary"
+	"sync"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/my-compute-cloud/mcc/agent/internal/protocol"
 )
 
 func loadAverage() (float64, bool) {
@@ -20,10 +24,12 @@ func loadAverage() (float64, bool) {
 }
 
 // memory reads the machine's memory and how much of it new work could have, in bytes: pages
-// that are free, or hold only what can be read again or thrown away.
-func memory() (total, available uint64) {
-	total, _ = unix.SysctlUint64("hw.memsize")
+// that are free, or hold only what can be read again or thrown away. Then swap, and the
+// kernel's own word on memory pressure.
+func memory() (m memoryReading) {
+	m.total, _ = unix.SysctlUint64("hw.memsize")
 	var pages uint64
+	ok := true
 	for _, name := range []string{"vm.page_free_count", "vm.page_speculative_count", "vm.page_purgeable_count"} {
 		// A count is 4 bytes on some systems and 8 on others.
 		b, err := unix.SysctlRaw(name)
@@ -33,8 +39,52 @@ func memory() (total, available uint64) {
 		case err == nil && len(b) == 8:
 			pages += binary.LittleEndian.Uint64(b)
 		default:
-			return total, 0
+			ok = false
 		}
 	}
-	return total, pages * uint64(unix.Getpagesize())
+	if ok {
+		m.available = pages * uint64(unix.Getpagesize())
+	}
+	// struct xsw_usage { u_int64_t xsu_total, xsu_avail, xsu_used; ... }
+	if b, err := unix.SysctlRaw("vm.swapusage"); err == nil && len(b) >= 24 {
+		m.swapTotal = binary.LittleEndian.Uint64(b[0:8])
+		m.swapUsed = binary.LittleEndian.Uint64(b[16:24])
+	}
+	// kVMPressureNormal, Warning, Critical.
+	if level, err := unix.SysctlUint32("kern.memorystatus_vm_pressure_level"); err == nil {
+		m.pressure = map[uint32]string{1: "normal", 2: "warning", 4: "critical"}[level]
+	}
+	return m
+}
+
+// The host port, asked for once: each call to mach_host_self adds a reference to it.
+var hostPort = sync.OnceValue(func() uintptr {
+	r, _, _ := syscall_syscall(libc_mach_host_self_trampoline_addr, 0, 0, 0)
+	return r
+})
+
+// cpuTimes reads the machine's CPU ticks with host_statistics(HOST_CPU_LOAD_INFO). macOS counts
+// them at 100 a second.
+func cpuTimes() []protocol.CpuTime {
+	const (
+		hostCPULoadInfo = 3
+		ticksPerSecond  = 100
+	)
+	// struct host_cpu_load_info { natural_t cpu_ticks[CPU_STATE_MAX]; }: user, system, idle, nice.
+	var ticks [4]uint32
+	count := uint32(len(ticks))
+	host := hostPort()
+	if host == 0 {
+		return nil
+	}
+	r, _, _ := syscall_syscall6(libc_host_statistics_trampoline_addr, host, hostCPULoadInfo,
+		uintptr(unsafe.Pointer(&ticks[0])), uintptr(unsafe.Pointer(&count)), 0, 0)
+	if r != 0 || count != uint32(len(ticks)) {
+		return nil
+	}
+	out := make([]protocol.CpuTime, 0, len(ticks))
+	for i, mode := range []string{"user", "system", "idle", "nice"} {
+		out = append(out, protocol.CpuTime{Mode: mode, Milliseconds: int(uint64(ticks[i]) * 1000 / ticksPerSecond)})
+	}
+	return out
 }

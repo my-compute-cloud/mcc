@@ -240,26 +240,48 @@ type Status struct {
 	Timings []StageTiming `json:"timings,omitempty"`
 }
 
-// NodeUsage: A reading of the machine itself, whatever it is running. A figure the agent could not read is absent.
+// CpuTime: Time the machine's CPUs have spent in one mode since it started, summed over all of them. It only grows, until the machine restarts.
+type CpuTime struct {
+	// user, nice, system, idle, iowait, irq, softirq or steal, as the system counts them
+	Mode         string `json:"mode"`
+	Milliseconds int    `json:"milliseconds"`
+}
+
+// VolumeUsage: One volume the agent keeps things on, and what it keeps there.
+type VolumeUsage struct {
+	// What the agent keeps on it: data (its VMs and images) and cache (job caches, where its owner put them elsewhere)
+	Uses       []string `json:"uses"`
+	TotalBytes int      `json:"total_bytes"`
+	// What is free to the agent's account
+	FreeBytes int `json:"free_bytes"`
+}
+
+// NodeUsage: A reading of the machine itself, whatever it is running. Counters are since the machine started; a figure the agent could not read is absent.
 type NodeUsage struct {
 	// Logical CPUs
 	Cpus int `json:"cpus,omitempty"`
 	// The one-minute load average, times 1000
-	Load1Milli       int `json:"load1_milli,omitempty"`
-	MemoryTotalBytes int `json:"memory_total_bytes,omitempty"`
+	Load1Milli int `json:"load1_milli,omitempty"`
+	// CPU time by mode, a counter
+	Cpu              []CpuTime `json:"cpu,omitempty"`
+	MemoryTotalBytes int       `json:"memory_total_bytes,omitempty"`
 	// Memory that new work could have without anything being swapped out
 	MemoryAvailableBytes int `json:"memory_available_bytes,omitempty"`
-	// Size of the volume the agent keeps its VMs, images and caches on
-	DiskTotalBytes int `json:"disk_total_bytes,omitempty"`
-	// What is free on that volume to the agent's account
-	DiskFreeBytes int `json:"disk_free_bytes,omitempty"`
+	SwapTotalBytes       int `json:"swap_total_bytes,omitempty"`
+	SwapUsedBytes        int `json:"swap_used_bytes,omitempty"`
+	// The system's own word on how short of memory it is, where it gives one (macOS)
+	MemoryPressure string `json:"memory_pressure,omitempty"`
+	// Time some work waited for memory, a counter, where the system counts it (Linux pressure stall information)
+	MemoryStallMilliseconds int `json:"memory_stall_milliseconds,omitempty"`
+	// The volumes the agent keeps its VMs, images and caches on, each once
+	Volumes []VolumeUsage `json:"volumes,omitempty"`
 }
 
 type Heartbeat struct {
 	Type string `json:"type"`
 	V    int    `json:"v"`
 	ID   string `json:"id"`
-	// How busy and how full the machine is. Sent with the first heartbeat of a connection and every few minutes after; empty in the others and from agents that do not measure it
+	// How busy and how full the machine is. Sent with the first heartbeat of a connection and about once a minute after; empty in the others and from agents that do not measure it
 	Usage NodeUsage `json:"usage,omitempty"`
 }
 
