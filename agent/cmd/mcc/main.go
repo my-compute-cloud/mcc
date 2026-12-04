@@ -43,6 +43,7 @@ import (
 	"github.com/my-compute-cloud/mcc/agent/internal/executor/process"
 	"github.com/my-compute-cloud/mcc/agent/internal/executor/tart"
 	"github.com/my-compute-cloud/mcc/agent/internal/identity"
+	"github.com/my-compute-cloud/mcc/agent/internal/pqtls"
 	"github.com/my-compute-cloud/mcc/agent/internal/programtask"
 	"github.com/my-compute-cloud/mcc/agent/internal/runnerbin"
 	"github.com/my-compute-cloud/mcc/agent/internal/tasklog"
@@ -217,7 +218,7 @@ func enroll(args []string) error {
 		"os":         runtime.GOOS,
 		"arch":       runtime.GOARCH,
 	})
-	res, err := http.Post(strings.TrimSuffix(*server, "/")+"/api/v1/enroll", "application/json", bytes.NewReader(body))
+	res, err := pqtls.Client(time.Minute).Post(strings.TrimSuffix(*server, "/")+"/api/v1/enroll", "application/json", bytes.NewReader(body))
 	if err != nil {
 		_ = os.Remove(filepath.Join(dir, "identity.key"))
 		return err

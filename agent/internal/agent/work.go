@@ -55,6 +55,41 @@ const sameRunner = `mcc_same_runner() {
 }
 `
 
+// rustCache is a shell function for the entry commands: what Rust's tools need to keep
+// between runs, in the cache the work was given (MCC_CACHE_DIR). It changes nothing for work
+// that has no cache, and nothing a build without Rust would notice.
+//
+//   - cargo's downloads, the crates it takes from registries and from git, are kept in
+//     cargo/registry and cargo/git, and MCC_CARGO_HOME names their directory. Cargo has no
+//     setting for the two alone, and CARGO_HOME itself is not set: it also holds bin, where
+//     rustup and `cargo install` put programs, and the account's config.toml. In a guest,
+//     whose home goes with the VM, the two directories are linked into cargo's home if it has
+//     none of its own ("link"). On the host the account's own ~/.cargo is left as it is.
+//   - sccache keeps what it compiled in sccache, through SCCACHE_DIR, unless that is set
+//     already. It means something only to a build that runs sccache with no other store: one
+//     that names a store of its own, GitHub's cache for one, uses that as before.
+//   - MCC_CARGO_TARGET_DIR names a directory a build may use as CARGO_TARGET_DIR. It is only
+//     named. Setting CARGO_TARGET_DIR for a build that did not ask would move its output away
+//     from target/, where its own scripts look for it. It is per system and architecture: what
+//     cargo builds for the machine it runs on has the same name whichever machine that is.
+const rustCache = `mcc_rust_cache() {
+  [ -n "${MCC_CACHE_DIR:-}" ] || return 0
+  local home="$MCC_CACHE_DIR/cargo" cargo d
+  mkdir -p "$home/registry" "$home/git" "$MCC_CACHE_DIR/sccache" 2>/dev/null || return 0
+  export MCC_CARGO_HOME="$home"
+  export MCC_CARGO_TARGET_DIR="$MCC_CACHE_DIR/cargo-target/$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m)"
+  export SCCACHE_DIR="${SCCACHE_DIR:-$MCC_CACHE_DIR/sccache}"
+  [ "${1:-}" = link ] || return 0
+  cargo="${CARGO_HOME:-$HOME/.cargo}"
+  mkdir -p "$cargo" 2>/dev/null || return 0
+  for d in registry git; do
+    if [ ! -e "$cargo/$d" ] && [ ! -L "$cargo/$d" ]; then
+      ln -s "$home/$d" "$cargo/$d" 2>/dev/null || true
+    fi
+  done
+}
+`
+
 // slotShare is the share name of a VM's slot: an empty directory the VM is booted with, which
 // the agent fills for the job once it has one (warm.go). In it, slotCache is the job's cache
 // and slotNixState the copy of the host's Nix database.
@@ -120,6 +155,8 @@ echo "` + stageMarker + stageNixSetup + `"
 ` + nixSetup + `if [ -r /etc/mcc/job-env ]; then
   . /etc/mcc/job-env
 fi
+# After the image's own say, which may have set where cargo's home is.
+` + rustCache + `mcc_rust_cache link || true
 echo "` + stageMarker + stageRunnerConnect + `"
 cd "$RUNNER"
 # Not exec: when the job has ended, what it fetched is kept for the next one.
@@ -150,6 +187,8 @@ echo "` + stageMarker + stageNixSetup + `"
 ` + nixSetup + `if [ -r /etc/mcc/job-env ]; then
   . /etc/mcc/job-env
 fi
+# After the image's own say, which may have set where cargo's home is.
+` + rustCache + `mcc_rust_cache link || true
 echo "` + stageMarker + stageRunnerConnect + `"
 cd "$RUNNER"
 # Not exec: when the job has ended, what it fetched is kept for the next one.
@@ -165,6 +204,7 @@ exit $rc
 // where every account on the host could read it.
 const hostRunnerScript = `set -euo pipefail
 IFS= read -r JIT
+` + rustCache + `mcc_rust_cache || true
 cd "$MCC_JOB_DIR/` + runnerShare + `"
 export ACTIONS_RUNNER_INPUT_JITCONFIG="$JIT"
 unset JIT
@@ -379,8 +419,9 @@ func taskParams(list []protocol.TaskParam) (map[string]string, error) {
 
 // taskCommand is what a task runs: its owner's command with the request's parameters in its
 // environment, reading the request's input if it has any. files is where the task finds the
-// hand-off directory, as the shell reads it.
-func taskCommand(m protocol.Workload, spec config.Task, hooks *taskHooks, files string) executor.Command {
+// hand-off directory, as the shell reads it, and cache what the entry command does about the
+// run's cache, or "" for a run without one.
+func taskCommand(m protocol.Workload, spec config.Task, hooks *taskHooks, files, cache string) executor.Command {
 	params, _ := taskParams(m.Params)
 	env := []string{"MCC_TASK=" + m.Task}
 	for k, v := range params {
@@ -390,13 +431,63 @@ func taskCommand(m protocol.Workload, spec config.Task, hooks *taskHooks, files 
 	if hooks.dir == "" {
 		files = ""
 	}
-	cmd := executor.Command{Script: taskEntry(spec, env, files)}
+	cmd := executor.Command{Script: taskEntry(spec, env, files, cache)}
 	if m.StdinBase64 != "" {
 		// Checked when the start was admitted.
 		input, _ := base64.StdEncoding.Strict().DecodeString(m.StdinBase64)
 		cmd.Stdin = bytes.NewReader(input)
 	}
 	return cmd
+}
+
+// taskCache is the cache the owner gave a task's runs, held until release is called: the
+// task's own, or that of the repository or organization the policy or a parameter names,
+// which is the one that repository's jobs get. The name is checked twice, here and where it
+// becomes a directory (cache.Manager), because a parameter's own pattern may let through what
+// names no repository. ok is false for a task or a host without a cache, and for a run that
+// cannot be placed in one, which runs without rather than with someone else's.
+func (c *cloud) taskCache(spec config.Task, w protocol.Workload, lg *slog.Logger) (dir string, release func(), ok bool) {
+	if spec.Cache == nil || c.o.Cache == nil {
+		return "", nil, false
+	}
+	var err error
+	if spec.Cache.Shared() {
+		params, _ := taskParams(w.Params)
+		var url string
+		if url, err = spec.Cache.GitHubURL(params); err == nil {
+			dir, release, err = c.o.Cache.Acquire(url)
+		}
+	} else {
+		dir, release, err = c.o.Cache.AcquireTask(w.Task)
+	}
+	if err != nil {
+		lg.Warn("running without a cache", "err", err)
+		return "", nil, false
+	}
+	held := release
+	return dir, func() {
+		held()
+		go c.o.Cache.Prune()
+	}, true
+}
+
+// hostTaskCache is what a task's entry command does about its cache on the host itself: the
+// directory is the cache, as for a job on the host.
+func hostTaskCache(dir string) string {
+	return "export MCC_CACHE_DIR=" + shellQuote(dir) + "\n" + rustCache + "mcc_rust_cache || true\n"
+}
+
+// guestTaskCache is the same in a VM, where the cache is a share, reached through a link
+// without spaces in its path as a job's is.
+func guestTaskCache(platform string) string {
+	share := macSharesDir + "/" + cacheShare
+	if platform == "linux" {
+		share = executor.LinuxSharesDir + "/" + cacheShare
+	}
+	return "if [ -d " + shellQuote(share) + " ]; then\n" +
+		"  ln -sfn " + shellQuote(share) + ` "$HOME/.mcc-cache"` + "\n" +
+		`  export MCC_CACHE_DIR="$HOME/.mcc-cache"` + "\nfi\n" +
+		rustCache + "mcc_rust_cache link || true\n"
 }
 
 // taskOutcome is how a task ended, in the words a finish hook is told.
@@ -431,6 +522,12 @@ func (c *cloud) executeTask(ctx context.Context, as *assignment, m protocol.Star
 		// On the host the task gets a copy, in its own directory and its own account's hands.
 		opts.SharedDirs = map[string]executor.SharedDir{taskShare: {Path: hooks.dir}}
 	}
+	cache := ""
+	if dir, release, ok := c.taskCache(spec, m.Workload, lg); ok {
+		// Registered before the directory's own cleanup, so it runs after the task has gone.
+		defer release()
+		cache = hostTaskCache(dir)
+	}
 
 	ex := c.o.HostExecutor
 	h, err := ex.Start(ctx, m.AssignmentID, protocol.ImageSpec{}, opts)
@@ -447,7 +544,7 @@ func (c *cloud) executeTask(ctx context.Context, as *assignment, m protocol.Star
 
 	started = true
 	var reason string
-	ran, reason = c.runToExit(ctx, as, m, lg, ex, h, taskCommand(m.Workload, spec, hooks, `"$`+process.JobDirEnv+`/`+taskShare+`"`), spec.Timeout())
+	ran, reason = c.runToExit(ctx, as, m, lg, ex, h, taskCommand(m.Workload, spec, hooks, `"$`+process.JobDirEnv+`/`+taskShare+`"`, cache), spec.Timeout())
 	return ran, reason
 }
 
@@ -781,9 +878,11 @@ func (c *cloud) execute(ctx context.Context, as *assignment, m protocol.Start, l
 	opts.SharedDirs = map[string]executor.SharedDir{}
 	opts.Stage = as.tl.stage
 	as.tl.stage(stageShares)
-	// A task gets no runner and no job cache either: it gets what its owner's hooks hand it.
+	// A task gets no runner: it gets what its owner's hooks hand it, and a cache if its owner
+	// gave it one.
 	var spec config.Task
 	hooks := &taskHooks{}
+	taskCache := ""
 	if m.Workload.Kind == workloadTask {
 		spec = c.o.Policy.Tasks[m.Workload.Task]
 		var err error
@@ -802,6 +901,12 @@ func (c *cloud) execute(ctx context.Context, as *assignment, m protocol.Start, l
 			opts.SharedDirs[taskShare] = executor.SharedDir{Path: hooks.dir, Writable: true}
 		}
 		taskRan = func(r bool) { started, ran = true, r }
+		if dir, release, ok := c.taskCache(spec, m.Workload, lg); ok {
+			opts.SharedDirs[cacheShare] = executor.SharedDir{Path: dir, Writable: true}
+			// Registered before the VM's own cleanup, so it runs after the VM is gone.
+			defer release()
+			taskCache = guestTaskCache(guestPlatform(m.Image))
+		}
 	}
 	if runner && c.o.Policy.SharedRunnerEnabled() && c.o.Runner != nil {
 		if dir := c.o.Runner.Current(guestPlatform(m.Image)); dir != "" {
@@ -853,7 +958,7 @@ func (c *cloud) execute(ctx context.Context, as *assignment, m protocol.Start, l
 	if m.Workload.Kind == workloadTask {
 		taskRan(false)
 		ran, reason := c.runToExit(ctx, as, m, lg, c.o.Executor, h,
-			taskCommand(m.Workload, spec, hooks, guestTaskFiles(guestPlatform(m.Image))), spec.Timeout())
+			taskCommand(m.Workload, spec, hooks, guestTaskFiles(guestPlatform(m.Image)), taskCache), spec.Timeout())
 		taskRan(ran)
 		return ran, reason
 	}

@@ -187,8 +187,9 @@ func (t *taskHooks) finish(started bool, outcome string, exitCode int) {
 // shell the executor runs passes it on exactly as written, after the environment the run has.
 // files is the shell's word for where the task finds the hand-off directory, or "" if the
 // task has no hooks. Parameters are not secrets and are named here; what the prepare hook
-// printed is read from a file, so that it is never an argument on the host.
-func taskEntry(spec config.Task, env []string, files string) string {
+// printed is read from a file, so that it is never an argument on the host. cache is what the
+// shell does about the run's cache, last, so that it finds what a hook set.
+func taskEntry(spec config.Task, env []string, files, cache string) string {
 	var b strings.Builder
 	if files != "" {
 		fmt.Fprintf(&b, "MCC_TASK_FILES=%s\nexport MCC_TASK_FILES\n", files)
@@ -202,7 +203,7 @@ func taskEntry(spec config.Task, env []string, files string) string {
 	for i, w := range spec.Command {
 		words[i] = shellQuote(w)
 	}
-	return b.String() + "exec " + strings.Join(words, " ") + "\n"
+	return b.String() + cache + "exec " + strings.Join(words, " ") + "\n"
 }
 
 // guestTaskFiles is where a task in a VM finds the hand-off directory.

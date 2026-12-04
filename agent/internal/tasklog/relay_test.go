@@ -21,16 +21,18 @@ func TestTheTwoEndsOfARelayedStreamAgreeAndNoOneElseDoes(t *testing.T) {
 		t.Fatal(err)
 	}
 	hostKey, _ := PublicKey(key)
+	hostKEM, _ := KEMPublicKey(key)
 	pin, _ := Pin(&key.PublicKey)
 	if !keyMatchesPin(hostKey, pin) || !keyMatchesPin(hostKey, "sha256//"+pin) {
 		t.Fatal("a key does not match its own pin")
 	}
 
-	end, clientKey, salt, auth, err := callerChannel(hostKey, "s3cret", "t1", 100, true)
+	end, ar, err := callerChannel(hostKey, hostKEM, "s3cret", "t1", 100, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	host, streamNonce, secret, err := HostChannel(key, clientKey, salt, auth, "t1", 100, true)
+	clientKey, ct, salt, auth := ar.ClientKey, ar.KEMCiphertext, ar.Salt, ar.Auth
+	host, streamNonce, secret, err := HostChannel(key, clientKey, ct, salt, auth, "t1", 100, true)
 	if err != nil || secret != "s3cret" {
 		t.Fatalf("the host read %q, %v", secret, err)
 	}
@@ -64,8 +66,15 @@ func TestTheTwoEndsOfARelayedStreamAgreeAndNoOneElseDoes(t *testing.T) {
 
 	// Another host, which is what a control plane that swapped the key would be, reads nothing.
 	other, _ := LoadOrCreateKey(filepath.Join(t.TempDir(), "output.key"))
-	if _, _, _, err := HostChannel(other, clientKey, salt, auth, "t1", 100, true); err == nil {
+	if _, _, _, err := HostChannel(other, clientKey, ct, salt, auth, "t1", 100, true); err == nil {
 		t.Error("a host with another key opened the caller's secret")
+	}
+	// The key derived for ML-KEM is the host's own, and the same each time.
+	if again, _ := KEMPublicKey(key); again != hostKEM {
+		t.Error("the host's ML-KEM key changed")
+	}
+	if otherKEM, _ := KEMPublicKey(other); otherKEM == hostKEM {
+		t.Error("two hosts have the same ML-KEM key")
 	}
 	otherKey, _ := PublicKey(other)
 	if keyMatchesPin(otherKey, pin) {
@@ -73,25 +82,31 @@ func TestTheTwoEndsOfARelayedStreamAgreeAndNoOneElseDoes(t *testing.T) {
 	}
 	// What the caller sent cannot be used again with a salt of someone else's choosing, nor to
 	// ask for something else: another task, another place to start, or not to follow.
-	_, _, salt2, _, _ := callerChannel(hostKey, "x", "t1", 100, true)
-	if _, _, _, err := HostChannel(key, clientKey, salt2, auth, "t1", 100, true); err == nil {
+	_, ar2, _ := callerChannel(hostKey, hostKEM, "x", "t1", 100, true)
+	if _, _, _, err := HostChannel(key, clientKey, ct, ar2.Salt, auth, "t1", 100, true); err == nil {
 		t.Error("the sealed secret opened under another salt")
+	}
+	// Nor with another encapsulated secret: both halves of the exchange count.
+	if _, _, _, err := HostChannel(key, clientKey, ar2.KEMCiphertext, salt, auth, "t1", 100, true); err == nil {
+		t.Error("the sealed secret opened with another ML-KEM ciphertext")
 	}
 	for _, asks := range []struct {
 		task   string
 		offset int64
 		follow bool
 	}{{"t2", 100, true}, {"t1", 101, true}, {"t1", 100, false}} {
-		if _, _, _, err := HostChannel(key, clientKey, salt, auth, asks.task, asks.offset, asks.follow); err == nil {
+		if _, _, _, err := HostChannel(key, clientKey, ct, salt, auth, asks.task, asks.offset, asks.follow); err == nil {
 			t.Errorf("the sealed secret opened for another request: %+v", asks)
 		}
 	}
-	for _, bad := range []struct{ clientKey, salt, auth string }{
-		{"not base64!", salt, auth},
-		{clientKey, "c2hvcnQ=", auth},
-		{clientKey, salt, "AAAA"},
+	for _, bad := range []struct{ clientKey, ct, salt, auth string }{
+		{"not base64!", ct, salt, auth},
+		{clientKey, "not base64!", salt, auth},
+		{clientKey, "c2hvcnQ=", salt, auth},
+		{clientKey, ct, "c2hvcnQ=", auth},
+		{clientKey, ct, salt, "AAAA"},
 	} {
-		if _, _, _, err := HostChannel(key, bad.clientKey, bad.salt, bad.auth, "t1", 100, true); err == nil {
+		if _, _, _, err := HostChannel(key, bad.clientKey, bad.ct, bad.salt, bad.auth, "t1", 100, true); err == nil {
 			t.Errorf("accepted %+v", bad)
 		}
 	}
@@ -111,15 +126,16 @@ func TestARequestSentAgainIsAnsweredUnderAnotherKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	hostKey, _ := PublicKey(key)
-	end, clientKey, salt, auth, err := callerChannel(hostKey, "s3cret", "t1", 0, true)
+	hostKEM, _ := KEMPublicKey(key)
+	end, ar, err := callerChannel(hostKey, hostKEM, "s3cret", "t1", 0, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	first, nonce1, _, err := HostChannel(key, clientKey, salt, auth, "t1", 0, true)
+	first, nonce1, _, err := HostChannel(key, ar.ClientKey, ar.KEMCiphertext, ar.Salt, ar.Auth, "t1", 0, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	again, nonce2, _, err := HostChannel(key, clientKey, salt, auth, "t1", 0, true)
+	again, nonce2, _, err := HostChannel(key, ar.ClientKey, ar.KEMCiphertext, ar.Salt, ar.Auth, "t1", 0, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,11 +161,18 @@ func TestARequestSentAgainIsAnsweredUnderAnotherKey(t *testing.T) {
 // what to pass on.
 func relayThrough(t *testing.T, key *ecdsa.PrivateKey, output string, meddle func(frame map[string]any) []map[string]any) *httptest.Server {
 	t.Helper()
+	hostKEM, _ := KEMPublicKey(key)
+	return relayWithKEMKey(t, key, hostKEM, output, meddle)
+}
+
+// relayWithKEMKey is relayThrough, telling the caller that the host's ML-KEM key is hostKEM.
+func relayWithKEMKey(t *testing.T, key *ecdsa.PrivateKey, hostKEM, output string, meddle func(frame map[string]any) []map[string]any) *httptest.Server {
+	t.Helper()
 	hostKey, _ := PublicKey(key)
 	pin, _ := Pin(&key.PublicKey)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/tasks/t1", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"output": map[string]any{"key": hostKey, "pin": "sha256//" + pin}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"output": map[string]any{"key": hostKey, "kem_key": hostKEM, "pin": "sha256//" + pin}})
 	})
 	mux.HandleFunc("GET /api/v1/tasks/t1/output", func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)
@@ -158,11 +181,12 @@ func relayThrough(t *testing.T, key *ecdsa.PrivateKey, output string, meddle fun
 		}
 		defer conn.CloseNow()
 		var attach struct {
-			Offset    int64  `json:"offset"`
-			Follow    bool   `json:"follow"`
-			ClientKey string `json:"client_key"`
-			Salt      string `json:"salt"`
-			Auth      string `json:"auth"`
+			Offset        int64  `json:"offset"`
+			Follow        bool   `json:"follow"`
+			ClientKey     string `json:"client_key"`
+			KEMCiphertext string `json:"kem_ciphertext"`
+			Salt          string `json:"salt"`
+			Auth          string `json:"auth"`
 		}
 		write := func(v any) error {
 			b, _ := json.Marshal(v)
@@ -172,7 +196,7 @@ func relayThrough(t *testing.T, key *ecdsa.PrivateKey, output string, meddle fun
 			return
 		}
 		// The host's part, as agent/relay.go plays it.
-		ch, nonce, _, err := HostChannel(key, attach.ClientKey, attach.Salt, attach.Auth, "t1", attach.Offset, attach.Follow)
+		ch, nonce, _, err := HostChannel(key, attach.ClientKey, attach.KEMCiphertext, attach.Salt, attach.Auth, "t1", attach.Offset, attach.Follow)
 		if err != nil {
 			_ = write(map[string]any{"error": "refused"})
 			return
@@ -259,5 +283,21 @@ func TestOutputReadThroughTheControlPlaneIsTheHostsOrAnError(t *testing.T) {
 				t.Fatalf("a control plane that %s was believed: %v", c.name, err)
 			}
 		})
+	}
+}
+
+// A control plane that hands the caller an ML-KEM key of its own learns that half of the
+// exchange, but not the P-256 half the pin guards: the host refuses, and nothing is read.
+func TestASwappedMLKEMKeyGetsNothing(t *testing.T) {
+	key, err := LoadOrCreateKey(filepath.Join(t.TempDir(), "output.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	theirs, _ := LoadOrCreateKey(filepath.Join(t.TempDir(), "output.key"))
+	theirKEM, _ := KEMPublicKey(theirs)
+	srv := relayWithKEMKey(t, key, theirKEM, "secret output", func(f map[string]any) []map[string]any { return []map[string]any{f} })
+	var out bytes.Buffer
+	if _, err := ReadRelay(context.Background(), nil, srv.URL, "token", "t1", "s3cret", "", 0, false, &out); err == nil || out.Len() != 0 {
+		t.Fatalf("read %q through a swapped ML-KEM key, %v", out.String(), err)
 	}
 }

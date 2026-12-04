@@ -17,6 +17,7 @@ import (
 
 	"github.com/my-compute-cloud/mcc/agent/internal/config"
 	"github.com/my-compute-cloud/mcc/agent/internal/identity"
+	"github.com/my-compute-cloud/mcc/agent/internal/pqtls"
 )
 
 const basePath = "/agent/v1/tasks/"
@@ -37,7 +38,7 @@ func newClient(s config.State, key *identity.Identity) (*client, error) {
 		return nil, fmt.Errorf("task worker requires HTTPS (except loopback)")
 	}
 	s.ServerURL = u.Scheme + "://" + u.Host
-	return &client{s, key, &http.Client{Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
+	return &client{s, key, &http.Client{Transport: pqtls.Transport(), Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
 
 func (c *client) post(ctx context.Context, path string, body []byte) (int, []byte, error) {

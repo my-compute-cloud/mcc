@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -215,5 +216,65 @@ func TestDiskXcodeAndCachePolicy(t *testing.T) {
 		if err := bad.Validate(); err == nil {
 			t.Errorf("%s was accepted", name)
 		}
+	}
+}
+
+func TestATasksCacheNamesARepositoryAndNothingElse(t *testing.T) {
+	for name, want := range map[string]string{
+		"acme/app":                       "https://github.com/acme/app",
+		"acme":                           "https://github.com/acme",
+		"https://github.com/acme/app/":   "https://github.com/acme/app",
+		"https://ghe.example.com/acme/x": "https://ghe.example.com/acme/x",
+	} {
+		if got, err := RepositoryURL(name); err != nil || got != want {
+			t.Errorf("RepositoryURL(%q) = %q, %v; want %q", name, got, err, want)
+		}
+	}
+	for _, name := range []string{"", "acme/..", "acme/.", "..", "../etc", "/etc", "acme/app/x", "acme//app", "acme/ app", "http://github.com/acme", "https://github.com", "https://github.com/../etc", "https://../acme"} {
+		if got, err := RepositoryURL(name); err == nil {
+			t.Errorf("RepositoryURL(%q) = %q; want an error", name, got)
+		}
+	}
+
+	byParam := TaskCache{RepositoryParam: "REPO"}
+	if got, err := byParam.GitHubURL(map[string]string{"REPO": "acme/app"}); err != nil || got != "https://github.com/acme/app" {
+		t.Errorf("by parameter: %q, %v", got, err)
+	}
+	for _, params := range []map[string]string{nil, {"REPO": "acme/.."}, {"OTHER": "acme/app"}} {
+		if got, err := byParam.GitHubURL(params); err == nil {
+			t.Errorf("GitHubURL(%v) = %q; want an error", params, got)
+		}
+	}
+
+	task := func(c *TaskCache) Policy {
+		return Policy{CacheDir: "/Users/me/mcc-cache", Tasks: map[string]Task{"agent": {
+			Command: []string{"/usr/local/bin/run-agent"}, Params: map[string]string{"REPO": "acme/.+"}, Cache: c,
+		}}}
+	}
+	for name, c := range map[string]*TaskCache{"none": nil, "its own": {}, "a repository": {Repository: "acme/app"}, "a parameter": {RepositoryParam: "REPO"}} {
+		if err := task(c).Validate(); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	for name, c := range map[string]*TaskCache{
+		"both":                     {Repository: "acme/app", RepositoryParam: "REPO"},
+		"a way out":                {Repository: "acme/.."},
+		"a parameter it lacks":     {RepositoryParam: "REPOSITORY"},
+		"a parameter by its value": {RepositoryParam: "acme/app"},
+	} {
+		if err := task(c).Validate(); err == nil {
+			t.Errorf("%s was accepted", name)
+		}
+	}
+	// Without cache_dir there is nowhere to keep one.
+	p := task(&TaskCache{})
+	p.CacheDir = ""
+	if err := p.Validate(); err == nil {
+		t.Error("a task's cache was accepted on a host that keeps no caches")
+	}
+	// A policy written before tasks had caches reads as it did.
+	var old Policy
+	if err := json.Unmarshal([]byte(`{"tasks":{"agent":{"command":["/bin/true"]}}}`), &old); err != nil || old.Tasks["agent"].Cache != nil || old.Validate() != nil {
+		t.Errorf("an older policy: %+v, %v", old.Tasks, err)
 	}
 }

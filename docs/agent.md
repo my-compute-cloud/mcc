@@ -487,7 +487,8 @@ A job's VM is deleted when the job ends, and its downloads with it. With `cache_
 job gets one subdirectory of it as a writable share, and the entry command sets `MCC_CACHE_DIR`
 to it. What uses it is up to the image: ours points the download caches of npm, Yarn, pip, uv,
 Go modules, NuGet and Homebrew there, in `/etc/mcc/job-env`, which the entry command reads if
-the image has it.
+the image has it. Rust is the agent's own doing, in any image: see [Rust](#rust). A declared
+task gets a cache only if its policy gives it one: see [A cache for a task](#a-cache-for-a-task).
 
 This is the one way a job can leave something for a later job, so decide who shares:
 
@@ -509,7 +510,73 @@ has ended.
 
 Caches are plain directories under `cache_dir/data`; deleting one only costs the next job its
 downloads. With `cache_max_gb`, the agent deletes whole caches, least recently used first, when
-the total passes the limit, and never one a running job is using.
+the total passes the limit, and never one a running job or task is using.
+
+### Rust
+
+Wherever work has a cache (a job in a VM, a job on the host, a task with a cache), the entry
+command sets these before the work starts. Nothing is needed in the image.
+
+| Variable | Value | What it does |
+|---|---|---|
+| `MCC_CARGO_HOME` | `$MCC_CACHE_DIR/cargo` | Holds `registry/` and `git/`: the crates cargo downloads. In a VM they are linked into cargo's home; see below |
+| `SCCACHE_DIR` | `$MCC_CACHE_DIR/sccache` | Where sccache keeps what it compiled, when it uses its local disk. Left alone if already set |
+| `MCC_CARGO_TARGET_DIR` | `$MCC_CACHE_DIR/cargo-target/<system>-<architecture>`, such as `darwin-arm64` | A directory a build may use as `CARGO_TARGET_DIR`. Only named, never used unasked |
+
+`CARGO_HOME`, `CARGO_TARGET_DIR` and `RUSTC_WRAPPER` are never set. A job without Rust gets
+three empty directories in its cache and nothing else.
+
+**Downloads.** Cargo has no setting for its registry and git directories alone, and
+`CARGO_HOME` also holds `bin`, where rustup and `cargo install` put programs, and your
+`config.toml`. So in a VM, whose home goes with it, the agent links `registry` and `git` in
+cargo's home (`$CARGO_HOME` if the image set it, else `~/.cargo`) to the two in the cache,
+unless the image already has them. On the host nothing is linked: the account's own `~/.cargo`
+is yours, and it already keeps its downloads between runs. A task or job on the host that
+wants the cache's copies, to share them with VM jobs, links them itself or sets
+`CARGO_HOME="$MCC_CARGO_HOME"`.
+
+**Compiled crates.** There are two ways to keep them, and the agent provides the place for
+both because neither is right for every build:
+
+- *A shared target directory.* Cargo reuses what an earlier run built of crates from the
+  registry and from git. It builds workspace members and path dependencies again in a new
+  checkout, because it goes by their files' times. It also moves a build's output: a workflow
+  that runs `target/debug/app` or copies `target/release/app` would no longer find it. So
+  this is yours to turn on, where you know the build:
+
+  ```yaml
+  - run: |
+      if [ -n "${MCC_CARGO_TARGET_DIR:-}" ]; then
+        echo "CARGO_TARGET_DIR=$MCC_CARGO_TARGET_DIR" >> "$GITHUB_ENV"
+        # For steps that name target/... themselves:
+        mkdir -p "$MCC_CARGO_TARGET_DIR"
+        [ -e target ] || ln -s "$MCC_CARGO_TARGET_DIR" target
+      fi
+  ```
+
+  The directory is per system and architecture, because what cargo builds for the machine it
+  runs on has the same name on a Linux guest as on a Mac. A target directory only grows.
+  Nothing trims it but `cache_max_gb`, which deletes a repository's whole cache when it is the
+  least recently used, so set that with a Rust build's tens of gigabytes in mind.
+- *sccache's local disk.* It keeps each crate's compiled output by what went into it, so it
+  also covers the crates of a new checkout, and a build's output stays in `target/`. It only
+  works with incremental compilation off (`CARGO_INCREMENTAL=0`), and sccache's documentation
+  says a hit needs the same absolute paths: the same checkout path and the same cargo home.
+  `SCCACHE_DIR` is set for you because it changes nothing unless a build runs sccache with no
+  other store. A workflow that sets `RUSTC_WRAPPER: sccache` with a store of its own, such as
+  `SCCACHE_GHA_ENABLED`, keeps using that store. To use the host's instead, leave the other
+  store off on these runners.
+
+Different compilers, targets, profiles and flags can use one directory of either kind: each
+tool keeps their output apart, so a mismatch costs room and a rebuild, not a wrong build.
+
+On a Mac a job's cache is a clone that is put back when the job ends
+([above](#job-caches)), and that holds for these directories too. Two builds at once do not
+wait for each other on cargo's lock, since each has its own copy, and neither sees what the
+other compiled until it has ended. When both end, the files of each are kept, the newer where
+they share a name. For downloads and for sccache that is safe: their files are named by what
+they hold. A shared target directory can end up with one job's final binary beside the
+other's record of it, which costs the next build a rebuild of that crate.
 
 ## Nix
 
@@ -645,7 +712,9 @@ What happens to a job:
    The runner is still registered for one job only.
 2. The runner starts there, with its configuration in its environment (which the runner reads
    and clears), never on its command line. With `cache_dir` set, `MCC_CACHE_DIR` names the
-   job's cache. A job run as `user` has that account's login environment; one run as the
+   job's cache, the cache itself and not a clone, with the [Rust](#rust) variables beside it.
+   Nothing reads `/etc/mcc/job-env` here: other tools find the cache only if the workflow
+   points them at it. A job run as `user` has that account's login environment; one run as the
    agent's account has the agent's `PATH` and `HOME` and nothing else of its environment.
 3. When the runner exits, the agent kills whatever the job started that is still in its
    process group, and deletes the directory. With `user`, and no other job running as it, the
@@ -699,6 +768,7 @@ command. Where a task runs is the pool's to say, as for any other work
 | `prepare` | none | A program this host runs before each run, to hand the task what a caller must not choose ([hooks](#hooks-around-a-task)) |
 | `finish` | none | A program this host runs after each run that started |
 | `hook_timeout_seconds` | 120 | The longest `prepare` or `finish` may run |
+| `cache` | none | Give each run a directory that outlives it, its own or a repository's ([a cache for a task](#a-cache-for-a-task)). Needs `cache_dir` |
 
 A parameter reaches the command as the environment variable `MCC_PARAM_<NAME>`, and never
 becomes part of a command line, so a value cannot add an argument or a second command. What
@@ -710,7 +780,8 @@ list for a moment while the task starts.
 A run gets `job-<assignment id>` in `host_tasks.dir` as its working directory, named in
 `MCC_JOB_DIR` and deleted afterwards, and `MCC_TASK` holds the task's name. The command is
 free to work anywhere else its account can, which is the point of a task: your checkout, your
-toolchains, your devices. Cleanup is the same as for a job on the host.
+toolchains, your devices. What it keeps between runs it keeps there, or in a
+[cache](#a-cache-for-a-task) if you give it one. Cleanup is the same as for a job on the host.
 
 The host tells the control plane the names of its tasks, their time limits, `max_concurrent`,
 and whether each reads input, so that a task is only sent to a host that has it. It does not send the commands, the patterns or
@@ -837,6 +908,81 @@ task `"max_concurrent": 1`. Take the `op` commands as a sketch and check them ag
 version you have. Nothing here is specific to 1Password; a hook is any program that prints
 `KEY=value` lines.
 
+### A cache for a task
+
+A task's directory is deleted after each run, and a task in a VM loses the VM. With `cache` a
+run gets a directory under `cache_dir` that the next run finds again, named in
+`MCC_CACHE_DIR`, with the [Rust](#rust) variables beside it. Without `cache`, the default, a
+task gets none: a writable directory is the one thing a run can leave for a later one, so
+who shares it is for you to say.
+
+| `cache` | Whose cache the run gets |
+|---|---|
+| `{}` | The task's own, `task=<name>` under `cache_dir/data`. Only this task's runs see it |
+| `{ "repository": "owner/name" }` | That repository's: the one GitHub Actions jobs get whose runners register with it. An organization's is `"owner"`; for a GitHub that is not github.com, write the whole URL, `https://ghe.example.com/owner/name` |
+| `{ "repository_param": "REPO" }` | The same, named by a parameter of the task, for a task that works on whichever repository a request names |
+
+Under `cache_scope: "host"` there is one cache, and a task with `cache` shares it whatever
+the setting says.
+
+A task that clones a repository and builds it, sharing that repository's cache with its
+pull request jobs on the same host:
+
+```json
+"cache_dir": "/Users/you/Library/Caches/mcc-jobs",
+"cache_max_gb": 80,
+"host_tasks": { "enabled": true, "user": "mcc-job", "dir": "/Users/mcc-job/work" },
+"tasks": {
+  "wreck-it": {
+    "command": ["/usr/local/bin/wreck-it-task"],
+    "params": { "REPO": "your-account/[A-Za-z0-9_.-]{1,100}" },
+    "timeout_seconds": 18000,
+    "max_concurrent": 1,
+    "cache": { "repository_param": "REPO" }
+  }
+}
+```
+
+A request with `REPO=your-account/game` then runs with `cache_dir/data/github.com+your-account+game`,
+which is what a job gets whose runner registered with `https://github.com/your-account/game`.
+Runners of a personal account register per repository and those of an organization with the
+organization, so for an organization's repositories name the organization, not the repository.
+
+- **The name is checked apart from the parameter's pattern.** It must be an owner, or an owner
+  and a repository, each a plain name. A value the pattern lets through that is neither, such
+  as `your-account/..`, names no cache, and nothing outside `cache_dir` is ever made or read.
+  That run, and one whose request leaves the parameter out, runs without a cache, and the
+  agent's log says so.
+- **On the host the task works in the cache itself**, as a job on the host does, not in a
+  clone. With `host_tasks.user`, that account must be able to write there: the agent makes the
+  directories as its own account. In a VM the cache is a writable share, as for a job, reached
+  through `~/.mcc-cache`.
+- **It is counted and kept like a job's.** `cache_max_gb` counts it, and it is never deleted
+  while a run is using it.
+- **Sharing is trust in both directions.** The task reads what any job of that repository
+  left, including a job for a pull request from a fork, and those jobs read what the task
+  left. Give a task a repository's cache only where you would let that repository's jobs
+  share one with each other.
+
+What a task on the host and a repository's jobs in VMs can both use, on a Mac:
+
+| In the cache | Shared between a macOS VM job and a task on the host |
+|---|---|
+| Cargo's downloads (`cargo/registry`, `cargo/git`) | Yes, by any system. The VM is linked to them; the task opts in ([Rust](#rust)) |
+| `MCC_CARGO_TARGET_DIR` | When both opt in, and for crates from the registry and git only. Both are `darwin-arm64`; cargo reuses a crate only for the same compiler release, profile, features and flags, and keeps the rest apart |
+| `SCCACHE_DIR` | The directory, yes. Hits between the two, in practice no: the VM builds under its own user's home and the task under another, and sccache wants the same paths. Each still hits what its own earlier runs left, if it builds at the same path each time, which a build in `MCC_JOB_DIR` does not |
+| Anything a Linux VM job compiled | No. Its target directory is another, and its sccache entries are for another target |
+| Nix builds (`nix/`), npm and the rest | Whatever the task points at them; nothing is set for a task but the Rust variables |
+
+When a VM job and a task on the host for the same repository run at once, the job has a clone
+made when it started and the task has the cache itself. The job does not see what the task
+writes meanwhile. When the job ends, each file it added, changed or touched is moved into the
+cache while the task may be using it; nothing is deleted. A crate cargo is unpacking or a
+target directory it is building into can change under the task at that moment. Cargo's own
+lock does not help, because the job held it on its clone. In the worst case the task's build
+fails once or rebuilds a crate; the cache is not left in a state a later build cannot use.
+Where that matters, do not opt both into `MCC_CARGO_TARGET_DIR`.
+
 ### Scripts in VMs
 
 A declared task is a command you wrote. A script is one the caller wrote: a shell script sent
@@ -949,6 +1095,10 @@ curl -k --pinnedpubkey "sha256//<pin>" -H "Authorization: Bearer $SECRET" \
 `-k` only tells curl not to look for a certificate authority; `--pinnedpubkey` is still
 enforced, and curl sends nothing to a server with another key.
 
+The listener speaks only TLS 1.3 with the post-quantum key exchange X25519MLKEM768, and refuses
+a client that cannot. `mcc logs` can; curl can when it is built on OpenSSL 3.5 or later (the
+one in nixpkgs is). The curl that comes with macOS, built on LibreSSL, cannot.
+
 ### Reading output through the control plane
 
 A caller who cannot reach the host at all, because it is behind a NAT or you would rather open
@@ -963,8 +1113,11 @@ sent is sealed between the caller and the host, so the control plane carries it 
 being able to read it:
 
 1. The caller makes a one-time key and agrees a shared key with the host's output key, the
-   one the pin is of. `output.key` exists on every host that keeps task output, whether or
-   not it listens.
+   one the pin is of, and encapsulates a second secret to the host's ML-KEM-768 key, which
+   the host makes from its output key. Both go into the key that seals the stream, so it is
+   post-quantum, and a control plane that swapped the ML-KEM key on the way still meets the
+   pinned P-256 key. `output.key` exists on every host that keeps task output, whether or not
+   it listens.
 2. The caller sends the task's secret sealed under the shared key. The host checks it against
    the hash that came with the task, as the listener does.
 3. The host sends the output in parts, each sealed under the shared key and tied to its place

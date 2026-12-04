@@ -40,7 +40,7 @@ func (c *cloud) handleAttach(ctx context.Context, m protocol.Attach) {
 		refuse(relayRefused)
 		return
 	}
-	ch, streamNonce, secret, err := tasklog.HostChannel(key, m.ClientKey, m.Salt, m.Auth, m.TaskID, int64(m.Offset), m.Follow)
+	ch, streamNonce, secret, err := tasklog.HostChannel(key, m.ClientKey, m.KemCiphertext, m.Salt, m.Auth, m.TaskID, int64(m.Offset), m.Follow)
 	if err != nil {
 		refuse(relayRefused)
 		return

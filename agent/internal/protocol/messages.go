@@ -211,6 +211,8 @@ type Capacity struct {
 	OutputAddress string `json:"output_address,omitempty"`
 	// The public key of the host's output listener: base64 of its SubjectPublicKeyInfo. Present whenever the host keeps task output, whether or not it listens; a caller reading through the relay agrees an encryption key with it
 	OutputKey string `json:"output_key,omitempty"`
+	// The host's ML-KEM-768 encapsulation key, base64, made from its output key. Present with output_key; a caller reading through the relay encapsulates a second secret to it, so that the stream is sealed under a post-quantum key exchange as well as P-256
+	OutputKemKey string `json:"output_kem_key,omitempty"`
 	// SHA-256, in base64, of the public key of the listener at output_address. A caller connects only to a server that has that key
 	OutputPin string `json:"output_pin,omitempty"`
 }
@@ -309,7 +311,7 @@ type Stop struct {
 	Reason       string `json:"reason,omitempty"`
 }
 
-// Attach: A caller wants a task's output relayed. The control plane passes this on and understands none of it but the ids: client_key and salt agree a secret with the host, and auth is the task's secret sealed under a key made from it, bound to the task, the offset and follow.
+// Attach: A caller wants a task's output relayed. The control plane passes this on and understands none of it but the ids: client_key, kem_ciphertext and salt agree a secret with the host, and auth is the task's secret sealed under a key made from it, bound to the task, the offset and follow.
 type Attach struct {
 	Type string `json:"type"`
 	V    int    `json:"v"`
@@ -323,6 +325,8 @@ type Attach struct {
 	Follow bool `json:"follow,omitempty"`
 	// The caller's one-time P-256 public key, base64
 	ClientKey string `json:"client_key"`
+	// A secret the caller encapsulated to the host's ML-KEM-768 key, base64
+	KemCiphertext string `json:"kem_ciphertext"`
 	// Random, chosen by the caller, base64
 	Salt string `json:"salt"`
 	// The task's secret, sealed with the agreed key, base64

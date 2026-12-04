@@ -27,6 +27,7 @@ import (
 	"github.com/my-compute-cloud/mcc/agent/internal/executor"
 	"github.com/my-compute-cloud/mcc/agent/internal/identity"
 	"github.com/my-compute-cloud/mcc/agent/internal/power"
+	"github.com/my-compute-cloud/mcc/agent/internal/pqtls"
 	"github.com/my-compute-cloud/mcc/agent/internal/protocol"
 	"github.com/my-compute-cloud/mcc/agent/internal/tasklog"
 )
@@ -39,6 +40,8 @@ var Version = "dev"
 // on which repository or organization the job's runner registers with.
 type CacheSource interface {
 	Acquire(githubURL string) (dir string, release func(), err error)
+	// AcquireTask is the same for a declared task's own cache, which no job shares.
+	AcquireTask(task string) (dir string, release func(), err error)
 	// Lend puts a clone of the cache at into instead, for a VM booted before its job, and
 	// returns what puts back what the job added (cache.Manager.Lend).
 	Lend(githubURL, into string) (giveBack func(), err error)
@@ -365,6 +368,7 @@ func wsURL(server, hostID string) string {
 func (c *cloud) session(ctx context.Context) error {
 	dialCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	conn, _, err := websocket.Dial(dialCtx, wsURL(c.o.ServerURL, c.o.HostID), &websocket.DialOptions{
+		HTTPClient: pqtls.Client(0),
 		HTTPHeader: http.Header{"User-Agent": []string{"mcc-agent/" + Version}},
 	})
 	cancel()
@@ -738,16 +742,21 @@ func (c *cloud) declaredTasks() []protocol.TaskCapacity {
 	return out
 }
 
-// outputKey is the public half of the host's output key, as callers are given it.
-func (c *cloud) outputKey() string {
+// outputKeys are the public halves of the host's output key and of the ML-KEM key made from
+// it, as callers are given them.
+func (c *cloud) outputKeys() (key, kemKey string) {
 	if c.o.OutputKey == nil || c.o.TaskOutput == nil {
-		return ""
+		return "", ""
 	}
 	k, err := tasklog.PublicKey(c.o.OutputKey)
 	if err != nil {
-		return ""
+		return "", ""
 	}
-	return k
+	kem, err := tasklog.KEMPublicKey(c.o.OutputKey)
+	if err != nil {
+		return "", ""
+	}
+	return k, kem
 }
 
 // hostRunner is the directory of the Actions runner built for this host's own system.
@@ -773,11 +782,12 @@ func (c *cloud) sendCapacity() {
 	for _, p := range c.o.Executor.GuestPlatforms() {
 		guests = append(guests, protocol.GuestCapacity{Platform: p, Limit: c.guestLimit(p)})
 	}
+	outputKey, outputKEMKey := c.outputKeys()
 	c.send(&protocol.Capacity{
 		Type: protocol.TypeCapacity, SlotsTotal: total, SlotsFree: free, ImagesReady: ready, Accepting: c.accepting(), Guests: guests,
 		ImagesWarm:     c.warmImages(c.connCtxOr()),
 		HostSlotsTotal: c.hostSlots(), HostSlotsFree: c.freeHostSlots(), Tasks: c.declaredTasks(),
-		OutputAddress: c.o.OutputAddress, OutputPin: c.o.OutputPin, OutputKey: c.outputKey(),
+		OutputAddress: c.o.OutputAddress, OutputPin: c.o.OutputPin, OutputKey: outputKey, OutputKemKey: outputKEMKey,
 		Scripts:  c.o.Policy.WorkloadAllowed("script"),
 		Draining: c.Draining(),
 	})

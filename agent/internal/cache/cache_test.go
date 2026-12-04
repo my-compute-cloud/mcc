@@ -38,6 +38,41 @@ func TestUnits(t *testing.T) {
 	}
 }
 
+func TestATasksOwnCacheIsNoRepositorysAndNoOtherTasks(t *testing.T) {
+	m := manager(t, ScopeRunner, 0)
+	build, release, err := m.AcquireTask("build")
+	if err != nil || filepath.Base(build) != "task=build" {
+		t.Fatalf("AcquireTask: %q, %v", build, err)
+	}
+	other, _, _ := m.AcquireTask("other")
+	// No URL makes a unit with '=' in it, whatever its host is called.
+	repo, _, _ := m.Acquire("https://task/build")
+	if build == other || build == repo {
+		t.Fatalf("build=%s other=%s repo=%s", build, other, repo)
+	}
+	for _, name := range []string{"", "..", ".", "a/b", "../etc"} {
+		if dir, _, err := m.AcquireTask(name); err == nil {
+			t.Errorf("AcquireTask(%q) = %q; want an error", name, dir)
+		}
+	}
+	// Held like any other: not deleted while the task runs, and deleted once it has ended.
+	fill(t, build, 100)
+	m.MaxBytes = 10
+	m.Prune()
+	if _, err := os.Stat(build); err != nil {
+		t.Fatal("a cache was deleted while its task ran")
+	}
+	release()
+	m.Prune()
+	if _, err := os.Stat(build); err == nil {
+		t.Fatal("a task's cache is not counted by the size limit")
+	}
+	// One cache for the host is the task's too.
+	if dir, _, _ := manager(t, ScopeHost, 0).AcquireTask("build"); filepath.Base(dir) != "host" {
+		t.Errorf("host scope: %q", dir)
+	}
+}
+
 func TestReposDoNotShare(t *testing.T) {
 	m := manager(t, ScopeRunner, 0)
 	a, _, _ := m.Acquire("https://github.com/acme/one")

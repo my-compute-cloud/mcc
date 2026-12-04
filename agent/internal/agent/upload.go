@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/my-compute-cloud/mcc/agent/internal/pqtls"
 )
 
 // The most of one task's output that is sent to be kept; the control plane takes no more.
@@ -66,7 +68,7 @@ func (c *cloud) uploadOutput(taskID string, lg *slog.Logger) {
 		req.Header.Set("X-MCC-Timestamp", ts)
 		req.Header.Set("X-MCC-Truncated", strconv.FormatBool(meta.Truncated || buf.over))
 		req.Header.Set("X-MCC-Signature", c.o.Identity.SignUpload(ts, c.o.HostID, taskID, hex.EncodeToString(sum[:])))
-		res, err := http.DefaultClient.Do(req)
+		res, err := pqtls.Client(0).Do(req)
 		cancel()
 		if err != nil {
 			last = err

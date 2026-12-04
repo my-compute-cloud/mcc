@@ -22,6 +22,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/my-compute-cloud/mcc/agent/internal/pqtls"
 )
 
 // Reading output from another machine goes over TLS, to a listener the host's owner turned on.
@@ -120,7 +122,10 @@ func (s *Store) ServeTLS(ctx context.Context, ln net.Listener, cert tls.Certific
 		<-ctx.Done()
 		_ = srv.Close()
 	}()
-	tl := tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
+	// Post-quantum or nothing: a client that cannot do the hybrid key exchange is refused.
+	cfg := pqtls.Config()
+	cfg.Certificates = []tls.Certificate{cert}
+	tl := tls.NewListener(ln, cfg)
 	if err := srv.Serve(tl); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
@@ -142,22 +147,7 @@ func ReadTLS(ctx context.Context, address, pin, id, secret string, offset int64,
 		return End{}, fmt.Errorf("reading from another machine needs the task's secret")
 	}
 	client := &http.Client{Transport: &http.Transport{
-		TLSClientConfig: &tls.Config{
-			MinVersion: tls.VersionTLS12,
-			// There is no authority to verify against: the pin is the whole of the trust, and it is
-			// checked here, before the handshake completes and so before any request is written.
-			InsecureSkipVerify: true,
-			VerifyConnection: func(cs tls.ConnectionState) error {
-				if len(cs.PeerCertificates) == 0 {
-					return ErrWrongKey
-				}
-				got := sha256.Sum256(cs.PeerCertificates[0].RawSubjectPublicKeyInfo)
-				if subtle.ConstantTimeCompare(got[:], want) != 1 {
-					return ErrWrongKey
-				}
-				return nil
-			},
-		},
+		TLSClientConfig: pinnedConfig(want),
 		// A proxy would see the address, and is not what the caller pinned.
 		Proxy: nil,
 	}}
@@ -167,4 +157,24 @@ func ReadTLS(ctx context.Context, address, pin, id, secret string, offset int64,
 		return end, ErrWrongKey
 	}
 	return end, err
+}
+
+// pinnedConfig is the TLS a caller speaks to a host's listener: post-quantum, and only to the
+// server whose key has the pin want.
+func pinnedConfig(want []byte) *tls.Config {
+	cfg := pqtls.Config()
+	// There is no authority to verify against: the pin is the whole of the trust, and it is
+	// checked here, before the handshake completes and so before any request is written.
+	cfg.InsecureSkipVerify = true
+	cfg.VerifyConnection = func(cs tls.ConnectionState) error {
+		if len(cs.PeerCertificates) == 0 {
+			return ErrWrongKey
+		}
+		got := sha256.Sum256(cs.PeerCertificates[0].RawSubjectPublicKeyInfo)
+		if subtle.ConstantTimeCompare(got[:], want) != 1 {
+			return ErrWrongKey
+		}
+		return nil
+	}
+	return cfg
 }

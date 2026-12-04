@@ -256,6 +256,59 @@ type Task struct {
 	Finish []string `json:"finish"`
 	// HookTimeoutSeconds is the longest Prepare or Finish may run. Zero means two minutes.
 	HookTimeoutSeconds int `json:"hook_timeout_seconds"`
+	// Cache gives each run a directory under cache_dir that outlives it, named in
+	// MCC_CACHE_DIR as a job's is. Absent, the default, gives it none: a writable directory
+	// is the one thing a run can leave for a later one, so the owner says who shares it.
+	Cache *TaskCache `json:"cache,omitempty"`
+}
+
+// TaskCache says whose cache a task's runs use. With neither field set the task has one of
+// its own, which only its runs see. With one of them it is the cache of a repository or
+// organization: the very one GitHub Actions jobs get whose runners register with it, under
+// cache_scope "runner". Under cache_scope "host" there is one cache, and the task shares it.
+type TaskCache struct {
+	// Repository names it in the policy: "owner/name", an organization's "owner", or the full
+	// URL runners register with, for a GitHub that is not github.com.
+	Repository string `json:"repository,omitempty"`
+	// RepositoryParam is the name of a parameter of the task whose value names it, in the same
+	// forms: for a task that works on whichever repository a request names. A run whose
+	// request leaves the parameter out, or gives a value that names no repository, runs
+	// without a cache rather than with someone else's.
+	RepositoryParam string `json:"repository_param,omitempty"`
+}
+
+// Shared reports whether the cache is a repository's, not the task's own.
+func (c TaskCache) Shared() bool { return c.Repository != "" || c.RepositoryParam != "" }
+
+// repositoryName is an owner, or an owner and a repository, each a plain name: nothing a path
+// reads as a way out. The policy's own pattern for a parameter may allow "owner/..".
+var repositoryName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)?$`)
+
+// RepositoryURL is the URL runners register with for a repository or organization named as a
+// task's cache names one, or why the name is not one.
+func RepositoryURL(name string) (string, error) {
+	rest, full := strings.CutPrefix(name, "https://")
+	if !full {
+		rest = "github.com/" + name
+	}
+	host, repo, _ := strings.Cut(strings.TrimSuffix(rest, "/"), "/")
+	if !repositoryName.MatchString(host) || strings.Contains(host, "/") || !repositoryName.MatchString(repo) {
+		return "", fmt.Errorf("%q does not name a repository or organization", name)
+	}
+	return "https://" + host + "/" + repo, nil
+}
+
+// GitHubURL is the URL of the repository or organization whose cache a run with these
+// parameters uses. Only for a cache that is Shared.
+func (c TaskCache) GitHubURL(params map[string]string) (string, error) {
+	if c.RepositoryParam == "" {
+		return RepositoryURL(c.Repository)
+	}
+	v, ok := params[c.RepositoryParam]
+	if !ok {
+		return "", fmt.Errorf("the request has no %s to say whose cache", c.RepositoryParam)
+	}
+	return RepositoryURL(v)
 }
 
 // HookTimeout is the longest one of the task's hooks may run.
@@ -371,6 +424,22 @@ func (p Policy) validateTasks() error {
 		}
 		if t.TimeoutSeconds < 0 || t.MaxConcurrent < 0 {
 			return fmt.Errorf("policy: tasks.%s: timeout_seconds and max_concurrent must not be negative", name)
+		}
+		if c := t.Cache; c != nil {
+			if p.CacheDir == "" {
+				return fmt.Errorf("policy: tasks.%s.cache needs cache_dir, which says where caches are kept", name)
+			}
+			if c.Repository != "" && c.RepositoryParam != "" {
+				return fmt.Errorf("policy: tasks.%s.cache has both repository and repository_param; choose one", name)
+			}
+			if c.Repository != "" {
+				if _, err := RepositoryURL(c.Repository); err != nil {
+					return fmt.Errorf("policy: tasks.%s.cache.repository: %w", name, err)
+				}
+			}
+			if _, declared := t.Params[c.RepositoryParam]; c.RepositoryParam != "" && !declared {
+				return fmt.Errorf("policy: tasks.%s.cache.repository_param %q is not a parameter of the task", name, c.RepositoryParam)
+			}
 		}
 	}
 	return nil

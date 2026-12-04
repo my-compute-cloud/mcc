@@ -158,6 +158,15 @@ func TestTheListenerServesCurlWithAPinnedKey(t *testing.T) {
 		t.Fatalf("ReadTLS: %q %+v %v", b.String(), end, err)
 	}
 
+	// A client that cannot do the post-quantum exchange is refused before it can send anything.
+	classical := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{
+		InsecureSkipVerify: true, CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256},
+	}}}
+	if res, err := classical.Get("https://" + address + "/v1/tasks/t1/output"); err == nil {
+		res.Body.Close()
+		t.Fatal("a client without ML-KEM was served")
+	}
+
 	curl, err := exec.LookPath("curl")
 	if err != nil {
 		t.Skip("curl is not installed")
@@ -168,7 +177,12 @@ func TestTheListenerServesCurlWithAPinnedKey(t *testing.T) {
 			"https://"+address+"/v1/tasks/t1/output").CombinedOutput()
 		return string(out), err
 	}
-	if out, err := run(pin); err != nil || out != "built\n" {
+	out, err := run(pin)
+	if err != nil && strings.Contains(out, "handshake failure") {
+		// LibreSSL, as macOS ships it, and OpenSSL before 3.5 do not have ML-KEM.
+		t.Skipf("this curl cannot do X25519MLKEM768: %s", strings.TrimSpace(out))
+	}
+	if err != nil || out != "built\n" {
 		t.Errorf("curl with the pin: %q, %v", out, err)
 	}
 	other, _ := LoadOrCreateKey(filepath.Join(t.TempDir(), "output.key"))

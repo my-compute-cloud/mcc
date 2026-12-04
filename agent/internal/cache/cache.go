@@ -80,6 +80,19 @@ func (m *Manager) unit(githubURL string) (string, error) {
 	return strings.ToLower(strings.Join(parts, "+")), nil
 }
 
+// taskUnit names the cache of a declared task that shares with no repository: "task=build".
+// '=' cannot appear in a unit made from a URL, so a task's own cache is never a repository's.
+// Under ScopeHost a task shares the one cache, as every job does.
+func (m *Manager) taskUnit(task string) (string, error) {
+	if m.Scope == ScopeHost {
+		return "host", nil
+	}
+	if !segment.MatchString(task) {
+		return "", fmt.Errorf("%q cannot name a cache", task)
+	}
+	return "task=" + task, nil
+}
+
 // Acquire returns the directory to share into a job's VM and a function to call when the VM
 // is gone. A unit is never deleted while a job holds it.
 func (m *Manager) Acquire(githubURL string) (string, func(), error) {
@@ -87,6 +100,19 @@ func (m *Manager) Acquire(githubURL string) (string, func(), error) {
 	if err != nil {
 		return "", nil, err
 	}
+	return m.acquire(unit)
+}
+
+// AcquireTask is Acquire for a declared task's own cache, which only that task's runs use.
+func (m *Manager) AcquireTask(task string) (string, func(), error) {
+	unit, err := m.taskUnit(task)
+	if err != nil {
+		return "", nil, err
+	}
+	return m.acquire(unit)
+}
+
+func (m *Manager) acquire(unit string) (string, func(), error) {
 	dir := filepath.Join(m.Root, "data", unit)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", nil, err

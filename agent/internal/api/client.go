@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/my-compute-cloud/mcc/agent/internal/pqtls"
 )
 
 // DefaultServer is the control plane the command line talks to when it is told no other.
@@ -66,7 +68,7 @@ func (c *Client) Do(ctx context.Context, method, path string, in, out any) (int,
 	}
 	client := c.HTTP
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		client = pqtls.Client(30 * time.Second)
 	}
 	res, err := client.Do(req)
 	if err != nil {

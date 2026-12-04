@@ -172,6 +172,7 @@
         "draining": { "type": "string", "description": "Why this host takes no new work although it could: \"upgrade\" while a newer agent waits for it to be idle, \"owner\" when its owner asked. Absent or empty otherwise" },
         "output_address": { "type": "string", "description": "host:port where this host gives a task's output to a caller that shows the task's secret. Absent unless its owner turned that on" },
         "output_key": { "type": "string", "description": "The public key of the host's output listener: base64 of its SubjectPublicKeyInfo. Present whenever the host keeps task output, whether or not it listens; a caller reading through the relay agrees an encryption key with it" },
+        "output_kem_key": { "type": "string", "description": "The host's ML-KEM-768 encapsulation key, base64, made from its output key. Present with output_key; a caller reading through the relay encapsulates a second secret to it, so that the stream is sealed under a post-quantum key exchange as well as P-256" },
         "output_pin": { "type": "string", "description": "SHA-256, in base64, of the public key of the listener at output_address. A caller connects only to a server that has that key" }
       },
       "required": ["slots_total", "slots_free", "images_ready", "accepting"]
@@ -272,17 +273,18 @@
     "Attach": {
       "type": "object",
       "x-message": "attach",
-      "description": "A caller wants a task's output relayed. The control plane passes this on and understands none of it but the ids: client_key and salt agree a secret with the host, and auth is the task's secret sealed under a key made from it, bound to the task, the offset and follow.",
+      "description": "A caller wants a task's output relayed. The control plane passes this on and understands none of it but the ids: client_key, kem_ciphertext and salt agree a secret with the host, and auth is the task's secret sealed under a key made from it, bound to the task, the offset and follow.",
       "properties": {
         "stream_id": { "type": "string", "description": "Names this stream in output and detach" },
         "task_id": { "type": "string" },
         "offset": { "type": "integer", "description": "Start this many bytes into the output" },
         "follow": { "type": "boolean", "description": "Keep sending until the task ends" },
         "client_key": { "type": "string", "description": "The caller's one-time P-256 public key, base64" },
+        "kem_ciphertext": { "type": "string", "description": "A secret the caller encapsulated to the host's ML-KEM-768 key, base64" },
         "salt": { "type": "string", "description": "Random, chosen by the caller, base64" },
         "auth": { "type": "string", "description": "The task's secret, sealed with the agreed key, base64" }
       },
-      "required": ["stream_id", "task_id", "client_key", "salt", "auth"]
+      "required": ["stream_id", "task_id", "client_key", "kem_ciphertext", "salt", "auth"]
     },
     "Detach": {
       "type": "object",

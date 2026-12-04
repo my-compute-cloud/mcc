@@ -7,6 +7,7 @@ import (
 	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/hkdf"
+	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -22,13 +23,19 @@ import (
 	"strings"
 
 	"github.com/coder/websocket"
+
+	"github.com/my-compute-cloud/mcc/agent/internal/pqtls"
 )
 
 // The relay carries a task's output from its host to a caller through the control plane, for
 // hosts no caller can reach. What passes through is sealed between the two ends:
 //
-//   - The caller makes a one-time P-256 key and agrees a secret with the host's output key
-//     (the one whose pin it was given), by Diffie-Hellman.
+//   - The caller agrees a secret with the host twice, and uses both: once by Diffie-Hellman
+//     between a one-time P-256 key and the host's output key (the one whose pin it was given),
+//     and once by encapsulating to the host's ML-KEM-768 key (FIPS 203), which the host derives
+//     from its output key. Someone who keeps the stream and later has a quantum computer must
+//     still break ML-KEM to read it; someone who swapped the ML-KEM key on the way must still
+//     break P-256, which the pin guards.
 //   - The caller sends the task's secret sealed under a key made from that and a salt of its
 //     choosing, bound to what it asks for: the task, where to start, and whether to follow.
 //     The host opens it and checks it against the hash that came with the task, as the direct
@@ -46,8 +53,9 @@ import (
 // listener, that rests on the caller having the right pin for the host.
 
 const (
-	relayAuthInfo  = "mcc-output-relay-v2 auth"
-	relayPartsInfo = "mcc-output-relay-v2 parts"
+	relayAuthInfo  = "mcc-output-relay-v3 auth"
+	relayPartsInfo = "mcc-output-relay-v3 parts"
+	relayKEMSeed   = "mcc-output-relay-v3 ml-kem-768 seed"
 	// The host's random bytes for one stream.
 	streamNonceSize = 32
 )
@@ -136,10 +144,46 @@ func PublicKey(key *ecdsa.PrivateKey) (string, error) {
 	return base64.StdEncoding.EncodeToString(der), nil
 }
 
+// kemKey is the host's ML-KEM-768 key, made from its output key: a host that has one has the
+// other, and there is nothing more to keep.
+func kemKey(key *ecdsa.PrivateKey) (*mlkem.DecapsulationKey768, error) {
+	priv, err := key.ECDH()
+	if err != nil {
+		return nil, err
+	}
+	seed, err := hkdf.Key(sha256.New, priv.Bytes(), nil, relayKEMSeed, mlkem.SeedSize)
+	if err != nil {
+		return nil, err
+	}
+	return mlkem.NewDecapsulationKey768(seed)
+}
+
+// KEMPublicKey is a host's ML-KEM-768 encapsulation key as callers are given it, in base64.
+func KEMPublicKey(key *ecdsa.PrivateKey) (string, error) {
+	dk, err := kemKey(key)
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(dk.EncapsulationKey().Bytes()), nil
+}
+
+// combine makes one secret of the two agreed ones, bound to everything that went into them, so
+// that it is as hard to find as the harder of the two.
+func combine(kemShared, ecdhShared, ciphertext, clientKey, hostKEMKey, hostKey []byte) []byte {
+	h := sha256.New()
+	for _, b := range [][]byte{ciphertext, clientKey, hostKEMKey, hostKey} {
+		var n [4]byte
+		binary.BigEndian.PutUint32(n[:], uint32(len(b)))
+		h.Write(n[:])
+		h.Write(b)
+	}
+	return append(append(append([]byte{}, kemShared...), ecdhShared...), h.Sum(nil)...)
+}
+
 // HostChannel is the host's end: from its own key, what the caller sent to attach, and what
 // the caller asked for. It returns the channel that seals this stream, the random bytes the
 // caller needs to open it, and the task's secret the caller sealed.
-func HostChannel(key *ecdsa.PrivateKey, clientKey, salt, auth, taskID string, offset int64, follow bool) (ch *Channel, streamNonce, secret string, err error) {
+func HostChannel(key *ecdsa.PrivateKey, clientKey, kemCiphertext, salt, auth, taskID string, offset int64, follow bool) (ch *Channel, streamNonce, secret string, err error) {
 	priv, err := key.ECDH()
 	if err != nil {
 		return nil, "", "", err
@@ -156,10 +200,27 @@ func HostChannel(key *ecdsa.PrivateKey, clientKey, salt, auth, taskID string, of
 	if err != nil || len(rawSalt) < 16 {
 		return nil, "", "", errors.New("the salt is too short")
 	}
-	shared, err := priv.ECDH(pub)
+	ct, err := base64.StdEncoding.DecodeString(kemCiphertext)
 	if err != nil {
 		return nil, "", "", err
 	}
+	dk, err := kemKey(key)
+	if err != nil {
+		return nil, "", "", err
+	}
+	kemShared, err := dk.Decapsulate(ct)
+	if err != nil {
+		return nil, "", "", err
+	}
+	ecdhShared, err := priv.ECDH(pub)
+	if err != nil {
+		return nil, "", "", err
+	}
+	hostKey, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	if err != nil {
+		return nil, "", "", err
+	}
+	shared := combine(kemShared, ecdhShared, ct, rawKey, dk.EncapsulationKey().Bytes(), hostKey)
 	authCh, err := newChannel(shared, rawSalt, relayAuthInfo)
 	if err != nil {
 		return nil, "", "", err
@@ -193,43 +254,63 @@ func (e *callerEnd) channel(streamNonce string) (*Channel, error) {
 	return newChannel(e.shared, append(append([]byte{}, e.salt...), raw...), relayPartsInfo)
 }
 
+// attachRequest is what a caller sends the host to attach, but for what it asks for.
+type attachRequest struct {
+	ClientKey, KEMCiphertext, Salt, Auth string
+}
+
 // callerChannel is the caller's end: from the host's public key, which the caller has checked
-// against its pin, and what it asks for. It returns what to send the host to attach.
-func callerChannel(hostKey, secret, taskID string, offset int64, follow bool) (end *callerEnd, clientKey, salt, auth string, err error) {
+// against its pin, the host's ML-KEM key, and what it asks for. It returns what to send the
+// host to attach.
+func callerChannel(hostKey, hostKEMKey, secret, taskID string, offset int64, follow bool) (end *callerEnd, req attachRequest, err error) {
 	der, err := base64.StdEncoding.DecodeString(hostKey)
 	if err != nil {
-		return nil, "", "", "", err
+		return nil, req, err
+	}
+	rawKEM, err := base64.StdEncoding.DecodeString(hostKEMKey)
+	if err != nil {
+		return nil, req, err
+	}
+	ek, err := mlkem.NewEncapsulationKey768(rawKEM)
+	if err != nil {
+		return nil, req, errors.New("the host's ML-KEM key is not one")
 	}
 	parsed, err := x509.ParsePKIXPublicKey(der)
 	if err != nil {
-		return nil, "", "", "", err
+		return nil, req, err
 	}
 	ec, ok := parsed.(*ecdsa.PublicKey)
 	if !ok {
-		return nil, "", "", "", errors.New("the host's key is not a P-256 key")
+		return nil, req, errors.New("the host's key is not a P-256 key")
 	}
 	hostPub, err := ec.ECDH()
 	if err != nil {
-		return nil, "", "", "", err
+		return nil, req, err
 	}
 	priv, err := ecdh.P256().GenerateKey(rand.Reader)
 	if err != nil {
-		return nil, "", "", "", err
+		return nil, req, err
 	}
 	rawSalt := make([]byte, 32)
 	if _, err := rand.Read(rawSalt); err != nil {
-		return nil, "", "", "", err
+		return nil, req, err
 	}
-	shared, err := priv.ECDH(hostPub)
+	ecdhShared, err := priv.ECDH(hostPub)
 	if err != nil {
-		return nil, "", "", "", err
+		return nil, req, err
 	}
+	kemShared, ct := ek.Encapsulate()
+	shared := combine(kemShared, ecdhShared, ct, priv.PublicKey().Bytes(), rawKEM, der)
 	authCh, err := newChannel(shared, rawSalt, relayAuthInfo)
 	if err != nil {
-		return nil, "", "", "", err
+		return nil, req, err
 	}
-	return &callerEnd{shared: shared, salt: rawSalt}, base64.StdEncoding.EncodeToString(priv.PublicKey().Bytes()),
-		base64.StdEncoding.EncodeToString(rawSalt), authCh.seal(fromCaller, 0, authAbout(taskID, offset, follow), []byte(secret)), nil
+	return &callerEnd{shared: shared, salt: rawSalt}, attachRequest{
+		ClientKey:     base64.StdEncoding.EncodeToString(priv.PublicKey().Bytes()),
+		KEMCiphertext: base64.StdEncoding.EncodeToString(ct),
+		Salt:          base64.StdEncoding.EncodeToString(rawSalt),
+		Auth:          authCh.seal(fromCaller, 0, authAbout(taskID, offset, follow), []byte(secret)),
+	}, nil
 }
 
 // keyMatchesPin reports whether a public key, as callers are given it, is the one a pin names.
@@ -262,7 +343,7 @@ func ReadRelay(ctx context.Context, client *http.Client, server, token, id, secr
 		return end, errors.New("reading through the control plane needs the task's secret")
 	}
 	if client == nil {
-		client = http.DefaultClient
+		client = pqtls.Client(0)
 	}
 	server = strings.TrimSuffix(server, "/")
 
@@ -279,8 +360,9 @@ func ReadRelay(ctx context.Context, client *http.Client, server, token, id, secr
 	var task struct {
 		Error  string `json:"error"`
 		Output struct {
-			Key string `json:"key"`
-			Pin string `json:"pin"`
+			Key    string `json:"key"`
+			KEMKey string `json:"kem_key"`
+			Pin    string `json:"pin"`
 		} `json:"output"`
 	}
 	err = json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&task)
@@ -302,7 +384,10 @@ func ReadRelay(ctx context.Context, client *http.Client, server, token, id, secr
 	if !keyMatchesPin(task.Output.Key, pin) {
 		return end, ErrWrongKey
 	}
-	caller, clientKey, salt, auth, err := callerChannel(task.Output.Key, secret, id, offset, follow)
+	if task.Output.KEMKey == "" {
+		return end, errors.New("the host that has the output gives no ML-KEM key; its agent is older than this mcc")
+	}
+	caller, ar, err := callerChannel(task.Output.Key, task.Output.KEMKey, secret, id, offset, follow)
 	if err != nil {
 		return end, err
 	}
@@ -318,7 +403,7 @@ func ReadRelay(ctx context.Context, client *http.Client, server, token, id, secr
 	defer conn.CloseNow()
 	conn.SetReadLimit(1 << 20)
 	attach, _ := json.Marshal(map[string]any{
-		"type": "attach", "offset": offset, "follow": follow, "client_key": clientKey, "salt": salt, "auth": auth,
+		"type": "attach", "offset": offset, "follow": follow, "client_key": ar.ClientKey, "kem_ciphertext": ar.KEMCiphertext, "salt": ar.Salt, "auth": ar.Auth,
 	})
 	if err := conn.Write(ctx, websocket.MessageText, attach); err != nil {
 		return end, err
