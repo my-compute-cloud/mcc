@@ -25,6 +25,8 @@ type Fake struct {
 	Scripts map[string]string
 	// Options records what each machine was started with, by assignment.
 	Options map[string]executor.StartOptions
+	// RunningAtStart records how many machines were running when each was started.
+	RunningAtStart map[string]int
 
 	// JobDuration is how long Exec "runs" after taking a job. Zero exits immediately.
 	JobDuration time.Duration
@@ -52,7 +54,7 @@ type Fake struct {
 }
 
 func New() *Fake {
-	return &Fake{commands: map[string][]string{}, prepared: map[string]bool{}, vms: map[string]executor.Handle{}, Stdin: map[string]string{}, Options: map[string]executor.StartOptions{}, Scripts: map[string]string{}, TakeJob: true}
+	return &Fake{commands: map[string][]string{}, prepared: map[string]bool{}, vms: map[string]executor.Handle{}, Stdin: map[string]string{}, Options: map[string]executor.StartOptions{}, Scripts: map[string]string{}, RunningAtStart: map[string]int{}, TakeJob: true}
 }
 
 func (f *Fake) Prepare(_ context.Context, image protocol.ImageSpec) error {
@@ -97,6 +99,7 @@ func (f *Fake) Start(ctx context.Context, id string, image protocol.ImageSpec, o
 	time.Sleep(f.Pace)
 	opts.BeginStage("boot")
 	time.Sleep(f.Pace)
+	f.RunningAtStart[id] = len(f.vms)
 	f.vms[id] = h
 	f.Started = append(f.Started, id)
 	return h, nil

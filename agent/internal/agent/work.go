@@ -937,6 +937,11 @@ func (c *cloud) execute(ctx context.Context, as *assignment, m protocol.Start, l
 			defer remove()
 		}
 	}
+	// A warm VM holds no slot of its own, so this VM may need one stopped first, as a job given
+	// a slot does (executeInSlot): to stay within max_vms, and within Apple's two macOS guests.
+	if w := c.a.warm; w != nil {
+		w.makeRoom(guestPlatform(m.Image))
+	}
 	started := time.Now()
 	as.tl.stage(stageStart)
 	h, err := c.o.Executor.Start(ctx, m.AssignmentID, m.Image, opts)
