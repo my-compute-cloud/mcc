@@ -45,7 +45,7 @@ func TestWhatOneCloudMayDoSaysNothingOfAnother(t *testing.T) {
 	machine.MaxVMs = 4
 	machine.AllowedImages = []string{"ghcr.io/mine/*"}
 	machine.AllowedGitHubURLs = []string{"https://github.com/me"}
-	machine.AllowedWorkloads = []string{"github-runner", "script"}
+	machine.AllowedWorkloads = &[]string{"github-runner", "script"}
 	machine.ActiveHours = "22:00-07:00"
 	machine.ShareNixStore = true
 	machine.CacheDir = "/var/cache/mcc"
@@ -99,6 +99,26 @@ func TestWhatOneCloudMayDoSaysNothingOfAnother(t *testing.T) {
 	}
 	if _, ok := p.Tasks["lint"]; !ok || len(p.Tasks) != 1 {
 		t.Fatalf("tasks: %+v", p.Tasks)
+	}
+
+	// A cloud says it takes declared tasks only as the machine's policy does, with an empty
+	// list; leaving the list out is GitHub runners only.
+	write(`{"allowed_workloads": [], "tasks": {"lint": {"command": ["/usr/bin/true"]}}}`)
+	if p, err = LoadCloudPolicy(dir, "acme", machine); err != nil || !p.TasksOnly() || p.WorkloadAllowed("github-runner") {
+		t.Fatalf("tasks only: %+v %v", p, err)
+	}
+	write(`{"allowed_workloads": ["script"]}`)
+	if p, err = LoadCloudPolicy(dir, "acme", machine); err != nil || p.WorkloadAllowed("github-runner") || !p.WorkloadAllowed("script") {
+		t.Fatalf("scripts only: %+v %v", p, err)
+	}
+	write(`{}`)
+	if p, err = LoadCloudPolicy(dir, "acme", machine); err != nil || p.TasksOnly() || !p.WorkloadAllowed("github-runner") || p.WorkloadAllowed("script") {
+		t.Fatalf("default: %+v %v", p, err)
+	}
+	// It cannot refuse GitHub jobs and run them on the host itself.
+	write(`{"allowed_workloads": [], "allowed_github_urls": ["https://github.com/acme"], "host_tasks": {"enabled": true, "github_runner": true}}`)
+	if _, err = LoadCloudPolicy(dir, "acme", machine); err == nil || !strings.Contains(err.Error(), "allowed_workloads") {
+		t.Fatalf("tasks only with GitHub jobs on the host: %v", err)
 	}
 
 	// A cap above the machine's is the machine's.

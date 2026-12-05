@@ -347,6 +347,9 @@ func (c *cloud) hostPolicyCheck(m protocol.Start) (reason, code string) {
 	if m.Workload.Kind != workloadGitHubRunner {
 		return fmt.Sprintf("unsupported workload %q", m.Workload.Kind), codeRefusedPolicy
 	}
+	if !p.WorkloadAllowed(workloadGitHubRunner) {
+		return "GitHub Actions jobs are not allowed on this host (allowed_workloads in its policy)", codeRefusedPolicy
+	}
 	if !p.HostTasks.GitHubRunner {
 		return "GitHub Actions jobs may not run on this host itself (host_tasks.github_runner in its policy)", codeRefusedPolicy
 	}

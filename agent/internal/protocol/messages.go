@@ -88,8 +88,8 @@ type HostPolicy struct {
 	ExcludedImages []string `json:"excluded_images,omitempty"`
 	// Repositories or organizations runners may register with. An entry ending in /* takes every repository of that account. Empty means any
 	AllowedGithubUrls []string `json:"allowed_github_urls,omitempty"`
-	// The kinds of work the host takes: github-runner, script
-	AllowedWorkloads []string `json:"allowed_workloads,omitempty"`
+	// The kinds of work the host takes besides the tasks it declares: github-runner, script. Always the whole list: empty means declared tasks only, with no GitHub Actions jobs and no scripts
+	AllowedWorkloads []string `json:"allowed_workloads"`
 	// Local time window such as 22:00-07:00. Empty means always
 	ActiveHours string `json:"active_hours,omitempty"`
 	// Per VM; 0 means a share of the host's

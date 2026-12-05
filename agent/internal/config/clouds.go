@@ -78,7 +78,7 @@ type CloudPolicy struct {
 	ExcludedImages       []string        `json:"excluded_images"`
 	AllowedGitHubURLs    []string        `json:"allowed_github_urls"`
 	ActiveHours          *string         `json:"active_hours"`
-	AllowedWorkloads     []string        `json:"allowed_workloads"`
+	AllowedWorkloads     *[]string       `json:"allowed_workloads"`
 	ScriptTimeoutSeconds int             `json:"script_timeout_seconds"`
 	ShareNixStore        bool            `json:"share_nix_store"`
 	HostTasks            CloudHostTasks  `json:"host_tasks"`

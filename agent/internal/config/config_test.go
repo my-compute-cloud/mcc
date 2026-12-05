@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -276,5 +278,55 @@ func TestATasksCacheNamesARepositoryAndNothingElse(t *testing.T) {
 	var old Policy
 	if err := json.Unmarshal([]byte(`{"tasks":{"agent":{"command":["/bin/true"]}}}`), &old); err != nil || old.Tasks["agent"].Cache != nil || old.Validate() != nil {
 		t.Errorf("an older policy: %+v, %v", old.Tasks, err)
+	}
+}
+
+// A policy that leaves allowed_workloads out takes GitHub runners only, as it always did. One
+// that says an empty list takes nothing but the tasks it declares: the one way to keep GitHub
+// Actions jobs off a host.
+func TestAnEmptyListOfWorkloadsIsTasksOnlyAndAMissingOneIsTheDefault(t *testing.T) {
+	cases := []struct {
+		name, body     string
+		github, script bool
+		tasksOnly      bool
+		reported       []string
+	}{
+		{"missing", `{}`, true, false, false, []string{"github-runner"}},
+		{"null", `{"allowed_workloads": null}`, true, false, false, []string{"github-runner"}},
+		{"empty", `{"allowed_workloads": []}`, false, false, true, []string{}},
+		{"scripts only", `{"allowed_workloads": ["script"]}`, false, true, false, []string{"script"}},
+		{"both", `{"allowed_workloads": ["github-runner", "script"]}`, true, true, false, []string{"github-runner", "script"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			_ = os.WriteFile(filepath.Join(dir, "policy.json"), []byte(c.body), 0o600)
+			p, err := LoadPolicy(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if p.WorkloadAllowed("github-runner") != c.github || p.WorkloadAllowed("script") != c.script || p.TasksOnly() != c.tasksOnly {
+				t.Fatalf("github %v, script %v, tasks only %v", p.WorkloadAllowed("github-runner"), p.WorkloadAllowed("script"), p.TasksOnly())
+			}
+			got := p.Workloads()
+			if got == nil || !slices.Equal(got, c.reported) {
+				t.Fatalf("workloads %#v, want %#v", got, c.reported)
+			}
+		})
+	}
+}
+
+// GitHub Actions jobs on the host itself are GitHub Actions jobs: a policy cannot refuse them
+// and let them run on the host in the same breath.
+func TestAHostThatRefusesGitHubJobsCannotRunThemOnItself(t *testing.T) {
+	p := DefaultPolicy()
+	p.AllowedGitHubURLs = []string{"https://github.com/me"}
+	p.HostTasks = HostTasks{Enabled: true, AllowSameUser: true, GitHubRunner: true}
+	if err := p.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	p.AllowedWorkloads = &[]string{}
+	if err := p.Validate(); err == nil || !strings.Contains(err.Error(), "allowed_workloads") {
+		t.Fatalf("refusing GitHub jobs while running them on the host: %v", err)
 	}
 }

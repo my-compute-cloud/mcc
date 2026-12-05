@@ -122,7 +122,7 @@ or less, write `clouds/<name>/policy.json`:
 | `allowed_images`, `excluded_images` | any image of that cloud | As in the machine's policy |
 | `allowed_github_urls` | any | As in the machine's policy |
 | `active_hours` | the machine's | `""` for always |
-| `allowed_workloads`, `script_timeout_seconds` | GitHub runners only | As in the machine's policy |
+| `allowed_workloads`, `script_timeout_seconds` | GitHub runners only | As in the machine's policy: `[]` for this cloud's declared tasks only ([tasks only](#a-host-that-takes-tasks-only)) |
 | `host_tasks` | off | `enabled`, `max` and `github_runner` only. The account and directory are the machine's, so the machine's policy must have `host_tasks` first |
 | `tasks` | none | Tasks this cloud may run. They are not the first cloud's tasks |
 | `share_nix_store` | `false` | As in the machine's policy |
@@ -329,11 +329,38 @@ ignored the report would only be refused.
 | `warm_vms` | `max_vms` | The most VMs this host keeps booted and waiting for its pools; 0 for none. See [Warm VMs](#warm-vms). Mac hosts only. |
 | `host_tasks` | off | Lets work run on the host itself, without a VM; see [below](#jobs-on-the-host-itself) |
 | `tasks` | none | Commands the control plane may ask this host to run, by name; see [below](#tasks) |
-| `allowed_workloads` | `["github-runner"]` | The kinds of work this host takes. Add `"script"` to let callers run their own shell scripts in its VMs; see [below](#scripts-in-vms) |
+| `allowed_workloads` | `["github-runner"]` | The kinds of work this host takes besides its declared tasks. Add `"script"` to let callers run their own shell scripts in its VMs; see [below](#scripts-in-vms). An empty list, `[]`, takes [declared tasks only](#a-host-that-takes-tasks-only) |
 | `script_timeout_seconds` | 3600 | The longest a script may run. A request can ask for less, not more |
 | `log_level` | `info` | `debug` logs everything; see [above](#debugging-and-running-a-build-of-your-own) |
 | `upgrade_wait_minutes` | 360 | How long running work may hold back a switch to a newer agent that has been installed; 0 for as long as it takes. See [above](#upgrading-and-draining-a-host) |
 | `task_output` | 64 MB a run, 1 GB in all, 7 days | How much of what tasks print is kept on this host; see [below](#task-output) |
+
+### A host that takes tasks only
+
+To give a host to your [tasks](#tasks) and keep everything else off it, say an empty list of
+workloads and declare the tasks it is for:
+
+```json
+"allowed_workloads": [],
+"tasks": {
+  "nightly": { "command": ["/usr/local/bin/nightly"] }
+}
+```
+
+It then takes no GitHub Actions jobs, in VMs or on the host itself, and no scripts; only the
+tasks it declares. Leaving `allowed_workloads` out is not the same: that is the default,
+GitHub runners only. `mcc policy check` and `mcc check` say "No GitHub Actions jobs." for
+such a policy, and `mcc check` warns when it declares no tasks either, since the host would
+then take no work at all. `host_tasks.github_runner` cannot be set with it.
+
+The agent reports the empty list, and the control plane reads it as it is meant: the host
+can stay in a pool that runs GitHub Actions jobs, and is given none of them and no warm VMs
+for them, only the pool's tasks. `mcc host show HOST` says "declared tasks only". The agent
+still refuses a GitHub job sent to it by a control plane that ignored the report. To take GitHub
+jobs again, remove the line, or list `"github-runner"`, and restart the agent.
+
+`"max_vms": 0` is not a way to say this: it keeps every VM off the host, tasks in VMs
+included, and still lets GitHub jobs run on the host itself where `host_tasks` allows them.
 
 ## Xcode from the host
 
@@ -814,7 +841,9 @@ needs its program at the same path in both.
 
 Without `host_tasks` nothing runs on the host itself, a task included, whatever pool a
 request names: leave it off and your tasks run in VMs only. Unlike a script, a task is not in
-`allowed_workloads`: you wrote its command, so declaring it is the yes.
+`allowed_workloads`: you wrote its command, so declaring it is the yes. So a host can take
+its tasks and nothing else: `"allowed_workloads": []` keeps GitHub Actions jobs and scripts
+off it ([a host that takes tasks only](#a-host-that-takes-tasks-only)).
 
 ```json
 "tasks": {
@@ -997,7 +1026,8 @@ request for one on the host itself is refused. And the host takes scripts only i
 
 `allowed_workloads` is the whole list of what the host accepts, and without it that is GitHub
 runners only, so an agent upgrade never widens what the host does. Declared tasks are not in
-the list: declaring one is the yes.
+the list: declaring one is the yes. `["script"]` takes scripts and no GitHub jobs, and `[]`
+takes neither ([tasks only](#a-host-that-takes-tasks-only)).
 
 The script reaches the VM on stdin and is run with `bash`. It is never an argument of a
 process on the host. It gets no Actions runner and no job cache, and the same VM limits

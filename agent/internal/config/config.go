@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -150,9 +151,13 @@ type Policy struct {
 	Tasks map[string]Task `json:"tasks"`
 	// AllowedWorkloads are the kinds of work this host takes from the control plane:
 	// "github-runner", and "script", a shell script the caller wrote, which runs only inside a
-	// VM. Empty means GitHub runners only, so that a newer agent never does more than the one
-	// before it unless the owner says so. Declared tasks need no entry: declaring one is the yes.
-	AllowedWorkloads []string `json:"allowed_workloads"`
+	// VM. Declared tasks need no entry: declaring one is the yes.
+	//
+	// Absent (or null) means GitHub runners only, so that a newer agent never does more than
+	// the one before it unless the owner says so. An empty list means what it says: nothing
+	// but the tasks the policy declares, so no GitHub Actions jobs and no scripts. A pointer,
+	// because the two must not be confused; read it through Workloads or WorkloadAllowed.
+	AllowedWorkloads *[]string `json:"allowed_workloads"`
 	// ScriptTimeoutSeconds is the longest a script may run. Zero means an hour.
 	ScriptTimeoutSeconds int `json:"script_timeout_seconds"`
 	// LogLevel is "debug" to have the agent log everything, including each line a runner
@@ -322,18 +327,24 @@ func (t Task) HookTimeout() time.Duration {
 // Hooks reports whether the task has a program the host runs around it.
 func (t Task) Hooks() bool { return len(t.Prepare) > 0 || len(t.Finish) > 0 }
 
+// Workloads are the kinds of work the owner lets run here, with the default filled in: GitHub
+// runners only when the policy does not say, and nothing (other than declared tasks) when it
+// says an empty list. Never nil.
+func (p Policy) Workloads() []string {
+	if p.AllowedWorkloads == nil {
+		return []string{"github-runner"}
+	}
+	return append([]string{}, *p.AllowedWorkloads...)
+}
+
 // WorkloadAllowed reports whether the owner lets this kind of work run here.
 func (p Policy) WorkloadAllowed(kind string) bool {
-	if len(p.AllowedWorkloads) == 0 {
-		return kind == "github-runner"
-	}
-	for _, k := range p.AllowedWorkloads {
-		if k == kind {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(p.Workloads(), kind)
 }
+
+// TasksOnly reports whether the host takes nothing but the tasks its policy declares: no GitHub
+// Actions jobs and no scripts.
+func (p Policy) TasksOnly() bool { return len(p.Workloads()) == 0 }
 
 // ScriptTimeout is the longest a script may run.
 // UpgradeWait is how long running work may hold back a switch to a newer agent. Zero means
@@ -583,7 +594,7 @@ func (p Policy) Validate() error {
 	if err := p.TaskOutput.validate(); err != nil {
 		return err
 	}
-	for _, k := range p.AllowedWorkloads {
+	for _, k := range p.Workloads() {
 		if k != "github-runner" && k != "script" {
 			return fmt.Errorf("policy: allowed_workloads %q is not github-runner or script", k)
 		}
@@ -620,6 +631,9 @@ func (h HostTasks) validate(p Policy) error {
 		return fmt.Errorf("policy: host_tasks.user %q is not an account name", h.User)
 	case h.User != "" && h.Dir == "":
 		return fmt.Errorf("policy: host_tasks.dir is needed with host_tasks.user: a directory that user can write to")
+	}
+	if h.GitHubRunner && !p.WorkloadAllowed("github-runner") {
+		return fmt.Errorf("policy: host_tasks.github_runner lets GitHub Actions jobs run on the host itself, but allowed_workloads does not list github-runner")
 	}
 	if h.GitHubRunner && len(p.AllowedGitHubURLs) == 0 {
 		return fmt.Errorf("policy: host_tasks.github_runner needs allowed_github_urls, to say whose workflows may run on this host")

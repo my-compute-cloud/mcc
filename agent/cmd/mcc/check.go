@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -162,6 +164,10 @@ func inspect(ctx context.Context, dir string) *report {
 			"Fix the file; `mcc policy check` says what it permits once it is valid. The agent does not start with a policy it cannot read.")
 	} else {
 		r.ok("policy", "The policy is valid (%s). %s", config.PolicyPath(dir), strings.Join(describePolicy(policy), " "))
+		if policy.TasksOnly() && len(policy.Tasks) == 0 {
+			r.warn("policy_takes_nothing", "The policy's allowed_workloads is an empty list, which means declared tasks only, and it declares none: this host takes no work.",
+				"Declare the tasks it is for under tasks, or leave allowed_workloads out to take GitHub Actions jobs as by default.")
+		}
 	}
 
 	// Each cloud the machine is enrolled in, and what the owner lets that cloud do here.
@@ -426,13 +432,15 @@ func describePolicy(p config.Policy) []string {
 		if p.HostTasks.GitHubRunner {
 			out = append(out, "GitHub Actions jobs may run on the host itself.")
 		}
-		var names []string
-		for name := range p.Tasks {
-			names = append(names, name)
-		}
-		if len(names) > 0 {
-			out = append(out, "Declared tasks: "+strings.Join(names, ", ")+".")
-		}
+	}
+	names := slices.Sorted(maps.Keys(p.Tasks))
+	switch {
+	case len(names) > 0 && p.TasksOnly():
+		out = append(out, "Declared tasks only: "+strings.Join(names, ", ")+".")
+	case len(names) > 0:
+		out = append(out, "Declared tasks: "+strings.Join(names, ", ")+".")
+	case p.TasksOnly():
+		out = append(out, "No declared tasks either, so it takes no work at all.")
 	}
 	if p.CacheDir != "" {
 		who := "each repository or organization its own"

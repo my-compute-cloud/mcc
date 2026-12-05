@@ -69,7 +69,7 @@
         "allowed_images": { "type": "array", "items": { "type": "string" }, "description": "Patterns of image sources the host runs. Empty means any image of the account" },
         "excluded_images": { "type": "array", "items": { "type": "string" }, "description": "Patterns of image sources the host never runs" },
         "allowed_github_urls": { "type": "array", "items": { "type": "string" }, "description": "Repositories or organizations runners may register with. An entry ending in /* takes every repository of that account. Empty means any" },
-        "allowed_workloads": { "type": "array", "items": { "type": "string" }, "description": "The kinds of work the host takes: github-runner, script" },
+        "allowed_workloads": { "type": "array", "items": { "type": "string" }, "description": "The kinds of work the host takes besides the tasks it declares: github-runner, script. Always the whole list: empty means declared tasks only, with no GitHub Actions jobs and no scripts" },
         "active_hours": { "type": "string", "description": "Local time window such as 22:00-07:00. Empty means always" },
         "cpus": { "type": "integer", "description": "Per VM; 0 means a share of the host's" },
         "memory_mb": { "type": "integer", "description": "Per VM; 0 means a share of the host's" },
@@ -85,7 +85,7 @@
         "upgrade_wait_minutes": { "type": "integer", "description": "How long running work may hold back a newer agent; 0 means as long as it takes" },
         "warm_vms": { "type": "integer", "description": "The most VMs the host keeps booted and waiting for its pools, whatever they ask; 0 when its owner allows none or the host cannot keep any" }
       },
-      "required": ["max_vms", "warm_vms"]
+      "required": ["max_vms", "warm_vms", "allowed_workloads"]
     },
     "TaskParam": {
       "type": "object",

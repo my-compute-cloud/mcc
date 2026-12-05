@@ -144,6 +144,7 @@ func TestHostWorkIsRefusedUnlessTheOwnerAllowsIt(t *testing.T) {
 	}{
 		{"not turned on", func(p *config.Policy) { p.HostTasks.Enabled = false }, oneRunner("x"), jitFor(acme), "does not run work without a VM", "refused_policy"},
 		{"GitHub jobs not allowed", func(p *config.Policy) { p.HostTasks.GitHubRunner = false }, oneRunner("x"), jitFor(acme), "host_tasks.github_runner", "refused_policy"},
+		{"declared tasks only", func(p *config.Policy) { p.AllowedWorkloads = &[]string{} }, oneRunner("x"), jitFor(acme), "GitHub Actions jobs are not allowed", "refused_policy"},
 		{"someone else's repository", nil, oneRunner("x"), jitFor("https://github.com/other"), "not allowed by local policy", "refused_policy"},
 		{"no list of whose workflows", func(p *config.Policy) { p.AllowedGitHubURLs = nil }, oneRunner("x"), jitFor(acme), "not allowed by local policy", "refused_policy"},
 		{"a work folder outside the job", nil, oneRunner("x"), workFolder("/Users/someone"), "work folder", "refused_policy"},

@@ -125,7 +125,7 @@ func TestCloudsShareTheMachineAndEachKeepsToItsOwnCap(t *testing.T) {
 func TestACloudIsNotGivenWhatTheOwnerGaveAnother(t *testing.T) {
 	f := fake.New()
 	machine := config.DefaultPolicy()
-	machine.AllowedWorkloads = []string{"github-runner", "script"}
+	machine.AllowedWorkloads = &[]string{"github-runner", "script"}
 	machine.AllowedImages = []string{"ghcr.io/cirruslabs/*"}
 	_, cps := startClouds(t, machine, f,
 		Cloud{Name: "default", Policy: machine},

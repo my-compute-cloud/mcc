@@ -18,7 +18,7 @@ func scriptStart(id, script string) map[string]any {
 
 func scriptPolicy() config.Policy {
 	p := config.DefaultPolicy()
-	p.AllowedWorkloads = []string{"github-runner", "script"}
+	p.AllowedWorkloads = &[]string{"github-runner", "script"}
 	return p
 }
 
@@ -98,11 +98,11 @@ func TestOnlyGitHubRunnersAreAllowedUnlessTheOwnerSaysMore(t *testing.T) {
 	if !p.WorkloadAllowed("github-runner") || p.WorkloadAllowed("script") {
 		t.Error("the default is not GitHub runners only")
 	}
-	p.AllowedWorkloads = []string{"script"}
+	p.AllowedWorkloads = &[]string{"script"}
 	if p.WorkloadAllowed("github-runner") || !p.WorkloadAllowed("script") {
 		t.Error("a list is not taken as the whole of what is allowed")
 	}
-	p.AllowedWorkloads = []string{"shell"}
+	p.AllowedWorkloads = &[]string{"shell"}
 	if err := p.Validate(); err == nil {
 		t.Error("an unknown workload was accepted")
 	}

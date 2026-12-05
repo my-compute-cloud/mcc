@@ -246,6 +246,9 @@ type poolHostView struct {
 	Connected bool   `json:"connected"`
 	Ready     bool   `json:"ready"`
 	NotReady  string `json:"not_ready"`
+	// Priority is how much the pool prefers this host: its work goes to the highest priority
+	// among the hosts that would take it, and waits for those while they are full.
+	Priority int `json:"priority"`
 	// WarmVMs is this host's share of the pool's warm VMs.
 	WarmVMs int `json:"warm_vms"`
 }
@@ -260,7 +263,10 @@ type poolView struct {
 	// WarmVMs is how many VMs of its image its hosts keep booted and waiting, in all. The
 	// control plane divides them among the hosts.
 	WarmVMs int `json:"warm_vms"`
-	Image   *struct {
+	// SpillAfter is how long work waits for the pool's highest priority hosts before it may go
+	// lower, in seconds; nil for as long as it is queued.
+	SpillAfter *int `json:"spill_after_seconds"`
+	Image      *struct {
 		Name   string `json:"name"`
 		Source string `json:"source"`
 	} `json:"image"`
@@ -285,7 +291,7 @@ func (p poolView) runs() string {
 }
 
 func pool(args []string) error {
-	const usage = "mcc pool list | show POOL | create NAME --label LABEL (--image IMAGE [--warm N] | --isolation host) | rename POOL NAME | set-image POOL IMAGE | set-warm POOL N | add-host POOL HOST | remove-host POOL HOST | clear-flag POOL | rm POOL"
+	const usage = "mcc pool list | show POOL | create NAME --label LABEL (--image IMAGE [--warm N] | --isolation host) | rename POOL NAME | set-image POOL IMAGE | set-warm POOL N | add-host POOL HOST | remove-host POOL HOST | set-priority POOL HOST N | set-spill POOL (SECONDS | never) | clear-flag POOL | rm POOL"
 	if len(args) == 0 {
 		return errors.New("usage: " + usage)
 	}
@@ -325,6 +331,7 @@ func pool(args []string) error {
 			return err
 		}
 		printPools([]poolView{p})
+		printPoolHosts(p)
 		return nil
 	case "create":
 		if len(k.args) != 1 || *label == "" || (*isolation != "host" && *img == "") {
@@ -385,6 +392,37 @@ func pool(args []string) error {
 			return err
 		}
 		return done("%s %s %s.", yes(args[0] == "add-host", "Added", "Removed"), k.args[1], yes(args[0] == "add-host", "to "+k.args[0], "from "+k.args[0]))
+	case "set-priority":
+		if err := k.need(3, "mcc pool set-priority POOL HOST N"); err != nil {
+			return err
+		}
+		n, err := strconv.Atoi(k.args[2])
+		if err != nil {
+			return fmt.Errorf("a priority is a whole number, higher preferred, not %q", k.args[2])
+		}
+		if err := k.send(http.MethodPatch, "/api/v1/pools/"+seg(k.args[0])+"/hosts/"+seg(k.args[1]), map[string]int{"priority": n}, nil); err != nil {
+			return err
+		}
+		return done("%s has priority %d in %s. Its work goes to the highest priority among the hosts that would take it, and waits for those while they are full.", k.args[1], n, k.args[0])
+	case "set-spill":
+		if err := k.need(2, "mcc pool set-spill POOL (SECONDS | never)"); err != nil {
+			return err
+		}
+		var spill *int
+		if k.args[1] != "never" {
+			n, err := strconv.Atoi(k.args[1])
+			if err != nil {
+				return fmt.Errorf("say how many seconds work waits for the highest priority hosts, or never, not %q", k.args[1])
+			}
+			spill = &n
+		}
+		if err := k.send(http.MethodPatch, "/api/v1/pools/"+seg(k.args[0]), map[string]*int{"spill_after_seconds": spill}, nil); err != nil {
+			return err
+		}
+		if spill == nil {
+			return done("Work in %s waits for its highest priority hosts for as long as it is queued.", k.args[0])
+		}
+		return done("Work in %s waits up to %ds for its highest priority hosts, then may go to the next priority down.", k.args[0], *spill)
 	case "clear-flag":
 		if err := k.need(1, "mcc pool clear-flag POOL"); err != nil {
 			return err
@@ -429,6 +467,30 @@ func printPools(pools []poolView) {
 	})
 }
 
+// printPoolHosts lists a pool's hosts, the one it prefers first.
+func printPoolHosts(p poolView) {
+	if len(p.Hosts) == 0 {
+		return
+	}
+	fmt.Println()
+	table("HOST\tPRIORITY\tSTATE", func(w io.Writer) {
+		for _, h := range p.Hosts {
+			state := "ready"
+			if !h.Connected {
+				state = "offline"
+			} else if !h.Ready {
+				state = or(h.NotReady, "not ready")
+			}
+			fmt.Fprintf(w, "%s\t%d\t%s\n", h.Name, h.Priority, state)
+		}
+	})
+	if p.SpillAfter != nil {
+		fmt.Printf("Work waits up to %ds for the highest priority hosts that would take it, then may go lower.\n", *p.SpillAfter)
+	} else {
+		fmt.Println("Work waits for the highest priority hosts that would take it while they are full.")
+	}
+}
+
 // ----- hosts -----
 
 type slots struct {
@@ -471,7 +533,7 @@ func describeReportedPolicy(p protocol.HostPolicy) []string {
 	out := []string{
 		"Images        " + images,
 		"Runners for   " + or(strings.Join(p.AllowedGithubUrls, ", "), "any repository or organization"),
-		"Work          " + or(strings.Join(p.AllowedWorkloads, ", "), "github-runner") + yes(p.HostTasks, ", and tasks on the host itself", ""),
+		"Work          " + reportedWorkloads(p),
 		"Hours         " + or(p.ActiveHours, "always"),
 	}
 	cache := "none"
@@ -481,6 +543,19 @@ func describeReportedPolicy(p protocol.HostPolicy) []string {
 	out = append(out, "Job cache     "+cache+yes(p.ShareNixStore, "; its Nix store is shared with jobs, read-only", ""))
 	out = append(out, "Network       "+yes(p.IsolateNetwork, "VMs reach the internet only", "VMs share the host's network")+yes(p.RequireNetworkIsolation, ", or do not run", ""))
 	return out
+}
+
+// reportedWorkloads says what kinds of work a host told the control plane it takes. An empty
+// list is a host that takes its declared tasks only; a missing one is from an agent that left
+// the default out, which was GitHub runners.
+func reportedWorkloads(p protocol.HostPolicy) string {
+	switch {
+	case p.AllowedWorkloads == nil:
+		return "github-runner" + yes(p.HostTasks, ", and tasks on the host itself", "")
+	case len(p.AllowedWorkloads) == 0:
+		return "declared tasks only, no GitHub Actions jobs" + yes(p.HostTasks, ", on the host itself or in VMs", "")
+	}
+	return strings.Join(p.AllowedWorkloads, ", ") + yes(p.HostTasks, ", and tasks on the host itself", "")
 }
 
 func (h hostView) state() string {
@@ -673,8 +748,10 @@ type taskView struct {
 	ExitCode *int              `json:"exit_code"`
 	Code     *string           `json:"code"`
 	Reason   *string           `json:"reason"`
-	HostID   *string           `json:"host_id"`
-	Created  time.Time         `json:"created_at"`
+	// Placement says why the task went to its host, or why it is still waiting.
+	Placement *string   `json:"placement"`
+	HostID    *string   `json:"host_id"`
+	Created   time.Time `json:"created_at"`
 }
 
 func (t taskView) what() string {
@@ -728,6 +805,9 @@ func task(args []string) error {
 		fmt.Println()
 		if t.Reason != nil && *t.Reason != "" {
 			fmt.Printf("  %s\n", *t.Reason)
+		}
+		if t.Placement != nil && *t.Placement != "" {
+			fmt.Printf("  %s\n", *t.Placement)
 		}
 	}
 	switch args[0] {

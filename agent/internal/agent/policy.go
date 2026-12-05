@@ -18,10 +18,6 @@ import (
 // environment of declared tasks, which may hold what the owner would not want to leave the
 // machine. The names of the tasks travel with the host's capacity.
 func policyReport(p config.Policy, isolationOK bool) protocol.HostPolicy {
-	workloads := slices.Clone(p.AllowedWorkloads)
-	if len(workloads) == 0 {
-		workloads = []string{workloadGitHubRunner}
-	}
 	cache := ""
 	if p.CacheDir != "" {
 		cache = p.CacheScope
@@ -34,11 +30,13 @@ func policyReport(p config.Policy, isolationOK bool) protocol.HostPolicy {
 		AllowedImages:     slices.Clone(p.AllowedImages),
 		ExcludedImages:    slices.Clone(p.ExcludedImages),
 		AllowedGithubUrls: slices.Clone(p.AllowedGitHubURLs),
-		AllowedWorkloads:  workloads,
-		ActiveHours:       p.ActiveHours,
-		Cpus:              p.CPUs,
-		MemoryMb:          p.MemoryMB,
-		DiskGb:            p.DiskGB,
+		// Always the whole list, never left out: an empty one is a host that takes declared
+		// tasks only, which the control plane must not read as the default.
+		AllowedWorkloads: p.Workloads(),
+		ActiveHours:      p.ActiveHours,
+		Cpus:             p.CPUs,
+		MemoryMb:         p.MemoryMB,
+		DiskGb:           p.DiskGB,
 		// What the host does, not what the file asks for: without Softnet a VM shares the
 		// host's network whatever the policy says.
 		IsolateNetwork:          p.NetworkIsolation() && isolationOK,
