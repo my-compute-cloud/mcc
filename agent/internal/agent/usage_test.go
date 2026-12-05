@@ -3,6 +3,8 @@ package agent
 import (
 	"testing"
 	"time"
+
+	"github.com/my-compute-cloud/mcc/agent/internal/protocol"
 )
 
 func TestAMachineSaysHowBusyAndHowFullItIs(t *testing.T) {
@@ -34,25 +36,32 @@ func TestAMachineSaysHowBusyAndHowFullItIs(t *testing.T) {
 }
 
 func TestCPUTimeOnlyGrows(t *testing.T) {
+	total := func(cpu []protocol.CpuTime) (ms int) {
+		for _, c := range cpu {
+			ms += c.Milliseconds
+		}
+		return ms
+	}
 	first := cpuTimes()
 	if len(first) < 4 {
 		t.Fatalf("cpu = %+v", first)
 	}
-	// Some work, so that some time passes on a CPU.
-	deadline := time.Now().Add(50 * time.Millisecond)
-	for time.Now().Before(deadline) {
-	}
+	// Some work, until some time passes on a CPU. Linux counts it in ticks, and a virtual
+	// machine's counters can stand still for longer than one would think, so this keeps busy
+	// until they move, for a while.
 	second := cpuTimes()
-	var before, after int
+	for deadline := time.Now().Add(5 * time.Second); total(second) <= total(first) && time.Now().Before(deadline); {
+		for busy := time.Now().Add(20 * time.Millisecond); time.Now().Before(busy); {
+		}
+		second = cpuTimes()
+	}
+	if after, before := total(second), total(first); after <= before {
+		t.Fatalf("no CPU time passed: %d then %d", before, after)
+	}
 	for i := range first {
 		if first[i].Mode != second[i].Mode || second[i].Milliseconds < first[i].Milliseconds {
 			t.Errorf("%+v then %+v", first[i], second[i])
 		}
-		before += first[i].Milliseconds
-		after += second[i].Milliseconds
-	}
-	if after <= before {
-		t.Errorf("no CPU time passed: %d then %d", before, after)
 	}
 }
 

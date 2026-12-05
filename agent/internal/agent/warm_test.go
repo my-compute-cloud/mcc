@@ -87,17 +87,6 @@ func warmIDs(f *fake.Fake) []string {
 	return out
 }
 
-func waitFor(t *testing.T, what string, ok func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for !ok() {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %s", what)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-
 func TestAWarmVMIsTiedToNoRepositoryUntilAJobIsGivenIt(t *testing.T) {
 	w := startWarmHost(t, config.DefaultPolicy())
 	unit := filepath.Join(w.cacheRoot, "data", "github.com+acme+one")

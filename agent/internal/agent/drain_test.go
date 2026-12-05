@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -47,6 +48,45 @@ func capacityWith(accepting bool, draining string) func(map[string]any) bool {
 	return func(m map[string]any) bool {
 		d, _ := m["draining"].(string)
 		return m["type"] == "capacity" && m["accepting"] == accepting && d == draining
+	}
+}
+
+// The control plane keeps the last capacity it is told, so an older one must never be sent
+// after a newer one, however the two were started.
+func TestTheLastCapacitySentIsTheLatest(t *testing.T) {
+	a, cp, _ := startOwned(t, fake.New())
+	c := a.clouds[0]
+	// One capacity is read, and held back before it is sent...
+	taken, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	c.capacity.Lock()
+	c.capacityTaken = func() { once.Do(func() { close(taken); <-release }) }
+	c.capacity.Unlock()
+	go c.sendCapacity()
+	<-taken
+	// ...while the owner drains the host, which says so in a capacity of its own.
+	drained := make(chan struct{})
+	go func() {
+		a.Drain(DrainOwner)
+		close(drained)
+	}()
+	time.Sleep(50 * time.Millisecond) // time enough for that one to overtake the held one, if it could
+	close(release)
+	<-drained
+
+	var last map[string]any
+	for quiet := false; !quiet; {
+		select {
+		case m := <-cp.msgs:
+			if m["type"] == "capacity" {
+				last = m
+			}
+		case <-time.After(300 * time.Millisecond):
+			quiet = true
+		}
+	}
+	if last == nil || last["draining"] != "owner" {
+		t.Fatalf("the last capacity sent says it is not draining: %v", last)
 	}
 }
 

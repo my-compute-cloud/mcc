@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -37,12 +38,19 @@ type controlPlane struct {
 	conn   *websocket.Conn
 	msgs   chan map[string]any
 	hellos chan protocol.Hello
+	// away, while set, turns the agent away before it can connect, as an unreachable control
+	// plane would.
+	away atomic.Bool
 }
 
 func newControlPlane(t *testing.T, id *identity.Identity) *controlPlane {
 	pubB, _ := base64.StdEncoding.DecodeString(id.PublicKey())
 	cp := &controlPlane{t: t, pub: pubB, msgs: make(chan map[string]any, 100), hellos: make(chan protocol.Hello, 10)}
 	cp.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if cp.away.Load() {
+			http.Error(w, "away", http.StatusServiceUnavailable)
+			return
+		}
 		c, err := websocket.Accept(w, r, nil)
 		if err != nil {
 			return
@@ -297,26 +305,37 @@ func TestPolicyImagesAndHours(t *testing.T) {
 	}
 }
 
+// waitFor waits a few seconds at most for ok.
+func waitFor(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !ok() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func TestStatusSurvivesDisconnect(t *testing.T) {
 	f := fake.New()
 	f.JobDuration = 300 * time.Millisecond
-	cp, _, _ := startAgent(t, config.DefaultPolicy(), f)
+	cp, _, _, a := startTheAgent(t, config.DefaultPolicy(), f, func(*Options) {})
 	<-cp.hellos
 	cp.send(startMsg("d1"))
 	cp.next(status("d1", "running"))
-	cp.dropConnection()
 
-	// The job finishes while disconnected; the next hello reports it.
+	// The job finishes while the control plane cannot be reached...
+	cp.away.Store(true)
+	cp.dropConnection()
+	waitFor(t, "the job to finish", func() bool {
+		w := a.Activity().Work
+		return len(w) == 1 && w[0].State == protocol.AgentAssignmentStateFinished
+	})
+	// ...and the next hello reports it.
+	cp.away.Store(false)
 	h := <-cp.hellos
-	for len(h.Assignments) == 0 || h.Assignments[0].State != protocol.AgentAssignmentStateFinished {
-		if len(h.Assignments) == 1 && h.Assignments[0].State == protocol.AgentAssignmentStateRunning {
-			cp.dropConnection()
-			h = <-cp.hellos
-			continue
-		}
-		t.Fatalf("hello after reconnect: %+v", h)
-	}
-	if h.Assignments[0].AssignmentID != "d1" {
+	if len(h.Assignments) != 1 || h.Assignments[0].AssignmentID != "d1" || h.Assignments[0].State != protocol.AgentAssignmentStateFinished {
 		t.Fatalf("hello after reconnect: %+v", h)
 	}
 	// Once delivered it is forgotten.

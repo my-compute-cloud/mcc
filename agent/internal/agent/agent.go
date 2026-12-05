@@ -186,6 +186,12 @@ type cloud struct {
 	conn        *websocket.Conn
 	connCtx     context.Context
 	streams     streams
+	// capacity is held from reading what the host has to sending it, so that the control plane,
+	// which keeps the last capacity it is told, is never told an older one last.
+	capacity sync.Mutex
+	// capacityTaken, if set, is called with each capacity read and not yet sent. Tests set it,
+	// holding capacity.
+	capacityTaken func()
 }
 
 func New(o Options) *Agent {
@@ -768,7 +774,11 @@ func (c *cloud) hostRunner() string {
 	return c.o.Runner.Current(runtime.GOOS)
 }
 
+// sendCapacity tells the control plane what the host has and will take now: the whole of it,
+// which replaces what it was told before.
 func (c *cloud) sendCapacity() {
+	c.capacity.Lock()
+	defer c.capacity.Unlock()
 	total, free := c.slotsTotal(), c.freeSlots()
 	c.mu.Lock()
 	ready := make([]string, 0, len(c.ready))
@@ -784,14 +794,18 @@ func (c *cloud) sendCapacity() {
 		guests = append(guests, protocol.GuestCapacity{Platform: p, Limit: c.guestLimit(p)})
 	}
 	outputKey, outputKEMKey := c.outputKeys()
-	c.send(&protocol.Capacity{
+	m := &protocol.Capacity{
 		Type: protocol.TypeCapacity, SlotsTotal: total, SlotsFree: free, ImagesReady: ready, Accepting: c.accepting(), Guests: guests,
 		ImagesWarm:     c.warmImages(c.connCtxOr()),
 		HostSlotsTotal: c.hostSlots(), HostSlotsFree: c.freeHostSlots(), Tasks: c.declaredTasks(),
 		OutputAddress: c.o.OutputAddress, OutputPin: c.o.OutputPin, OutputKey: outputKey, OutputKemKey: outputKEMKey,
 		Scripts:  c.o.Policy.WorkloadAllowed("script"),
 		Draining: c.Draining(),
-	})
+	}
+	if c.capacityTaken != nil {
+		c.capacityTaken()
+	}
+	c.send(m)
 }
 
 // applyConfig records the images the control plane may ask for, and prepares those a pool of
