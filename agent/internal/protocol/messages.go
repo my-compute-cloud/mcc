@@ -238,6 +238,37 @@ type Status struct {
 	ExitCode int `json:"exit_code,omitempty"`
 	// The stages of the start that have ended so far, in order, for whoever asks why a job was slow to start. Sent with running and with the last status
 	Timings []StageTiming `json:"timings,omitempty"`
+	// What the work used in all. Sent with the last status, by an agent that measured it
+	Usage WorkUsage `json:"usage,omitempty"`
+}
+
+// WorkUsage: What one piece of work used: its VM, or its processes on the host.
+type WorkUsage struct {
+	// CPU time, summed over all CPUs
+	CpuMilliseconds int `json:"cpu_milliseconds,omitempty"`
+	// The most memory it held at once, as often as the agent looked
+	MemoryPeakBytes int `json:"memory_peak_bytes,omitempty"`
+}
+
+// WorkSample: What one piece of work running now has used so far.
+type WorkSample struct {
+	AssignmentID string `json:"assignment_id"`
+	// CPU time so far, summed over all CPUs: a counter for as long as the work runs
+	CpuMilliseconds int `json:"cpu_milliseconds"`
+	// Memory it holds now
+	MemoryBytes int `json:"memory_bytes"`
+}
+
+// GpuUsage: One GPU of the machine, and how busy it is.
+type GpuUsage struct {
+	Name string `json:"name"`
+	// GPU cores, where the system says (Apple silicon)
+	Cores int `json:"cores,omitempty"`
+	// How busy it has been lately, as the system or its driver says
+	UtilizationPercent int `json:"utilization_percent,omitempty"`
+	// Its own memory in use. Absent where it shares the machine's memory (Apple silicon)
+	MemoryUsedBytes  int `json:"memory_used_bytes,omitempty"`
+	MemoryTotalBytes int `json:"memory_total_bytes,omitempty"`
 }
 
 // CpuTime: Time the machine's CPUs have spent in one mode since it started, summed over all of them. It only grows, until the machine restarts.
@@ -275,6 +306,9 @@ type NodeUsage struct {
 	MemoryStallMilliseconds int `json:"memory_stall_milliseconds,omitempty"`
 	// The volumes the agent keeps its VMs, images and caches on, each once
 	Volumes []VolumeUsage `json:"volumes,omitempty"`
+	Gpus    []GpuUsage    `json:"gpus,omitempty"`
+	// The work running now that the agent could measure, for this cloud
+	Work []WorkSample `json:"work,omitempty"`
 }
 
 type Heartbeat struct {

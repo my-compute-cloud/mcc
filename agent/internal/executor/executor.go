@@ -6,6 +6,7 @@ package executor
 import (
 	"context"
 	"io"
+	"time"
 
 	"github.com/my-compute-cloud/mcc/agent/internal/protocol"
 )
@@ -101,6 +102,23 @@ type Executor interface {
 	MaxVMs(image protocol.ImageSpec) int
 	// GuestPlatforms are the ImageSpec platforms this executor can run on this host.
 	GuestPlatforms() []string
+}
+
+// Usage is what a machine, or the processes of work on the host, have used so far.
+type Usage struct {
+	// CPU is the CPU time used, summed over all CPUs. For a VM it is all the guest did.
+	CPU time.Duration
+	// Memory is what is resident now: for a VM, the guest memory the host has given it.
+	Memory uint64
+	// MemoryPeak is the most that was resident at once, where the executor knows it. Zero
+	// leaves it to whoever asks often enough to see it.
+	MemoryPeak uint64
+}
+
+// Metered is an executor that can say what a machine of its own, or work it runs on the host,
+// uses. ok is false when it cannot, as for a machine that has gone.
+type Metered interface {
+	Usage(h Handle) (u Usage, ok bool)
 }
 
 // LateShares is an executor whose guests see what the host puts in a shared directory after

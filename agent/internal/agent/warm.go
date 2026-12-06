@@ -525,6 +525,7 @@ func (c *cloud) executeInSlot(ctx context.Context, as *assignment, m protocol.St
 	var slot string
 	if vm := w.take(ctx, spec, c.a.baseVersion(ctx, m.Image)); vm != nil {
 		h, slot = vm.h, vm.slot
+		c.meter(as, c.o.Executor, h, true)
 		lg.Info("VM started", "vm", h.Name, "warm", true, "waited", time.Since(started).Round(time.Millisecond))
 	} else {
 		w.makeRoom(guestPlatform(m.Image))
@@ -535,6 +536,7 @@ func (c *cloud) executeInSlot(ctx context.Context, as *assignment, m protocol.St
 			w.discard(h, slot)
 			return false, fmt.Sprintf("starting VM: %v", err)
 		}
+		c.meter(as, c.o.Executor, h, false)
 		lg.Info("VM started", "vm", h.Name, "boot", time.Since(started).Round(time.Millisecond))
 	}
 	as.tl.stage(stageShares)
@@ -542,6 +544,7 @@ func (c *cloud) executeInSlot(ctx context.Context, as *assignment, m protocol.St
 	// more, then the slot.
 	var giveBack func()
 	defer func() {
+		c.measure(as)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		if err := c.o.Executor.Stop(ctx, h); err != nil {

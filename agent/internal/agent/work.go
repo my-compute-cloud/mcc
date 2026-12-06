@@ -534,7 +534,9 @@ func (c *cloud) executeTask(ctx context.Context, as *assignment, m protocol.Star
 
 	ex := c.o.HostExecutor
 	h, err := ex.Start(ctx, m.AssignmentID, protocol.ImageSpec{}, opts)
+	c.meter(as, ex, h, false)
 	defer func() {
+		c.measure(as)
 		stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		if err := ex.Stop(stopCtx, h); err != nil {
@@ -839,7 +841,9 @@ func (c *cloud) executeOnHost(ctx context.Context, as *assignment, m protocol.St
 	}
 	as.tl.stage(stageRunnerCopy)
 	h, err := ex.Start(ctx, m.AssignmentID, protocol.ImageSpec{}, opts)
+	c.meter(as, ex, h, false)
 	defer func() {
+		c.measure(as)
 		stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		if err := ex.Stop(stopCtx, h); err != nil {
@@ -952,7 +956,9 @@ func (c *cloud) execute(ctx context.Context, as *assignment, m protocol.Start, l
 	if err != nil {
 		return false, fmt.Sprintf("starting VM: %v", err)
 	}
+	c.meter(as, c.o.Executor, h, false)
 	defer func() {
+		c.measure(as)
 		stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		if err := c.o.Executor.Stop(stopCtx, h); err != nil {

@@ -58,6 +58,9 @@ type Process struct {
 type job struct {
 	dir string
 	cmd *exec.Cmd
+	// ended is what the work used in all, from the kernel when its first process exited; nil
+	// while it runs.
+	ended *executor.Usage
 	// kept are the directories this work was lent, to tidy and give back.
 	kept []kept
 }
@@ -245,7 +248,15 @@ func (p *Process) Exec(ctx context.Context, h executor.Handle, c executor.Comman
 	_ = p.writeState(state{AssignmentID: h.AssignmentID, Dir: j.dir, PID: cmd.Process.Pid, Started: startedAt(cmd.Process.Pid)})
 
 	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
+	go func() {
+		err := cmd.Wait()
+		if u, ok := endedUsage(cmd.ProcessState); ok {
+			p.mu.Lock()
+			j.ended = &u
+			p.mu.Unlock()
+		}
+		done <- err
+	}()
 	select {
 	case err := <-done:
 		return exitCode(err)

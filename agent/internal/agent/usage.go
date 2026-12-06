@@ -31,6 +31,7 @@ func nodeUsage(volumes ...usageVolume) protocol.NodeUsage {
 	u.SwapTotalBytes, u.SwapUsedBytes = int(m.swapTotal), int(m.swapUsed)
 	u.MemoryPressure, u.MemoryStallMilliseconds = m.pressure, int(m.stallMs)
 	u.Volumes = volumeUsage(volumes)
+	u.Gpus = gpus()
 	return u
 }
 

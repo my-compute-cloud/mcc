@@ -57,6 +57,7 @@ type Tart struct {
 	mu      sync.Mutex
 	builds  map[string]int       // base -> how many times this agent has built it
 	running map[string]*exec.Cmd // VM name -> `tart run` process
+	vmPID   map[string]int       // VM name -> the process its guest runs in, once found
 	made    map[string]bool      // job VMs this agent made, when there is no Dir to keep them in
 	prepMu  sync.Mutex           // serialises image pulls
 	built   map[string]string    // base name -> the image digest it was built from
@@ -396,6 +397,7 @@ func (t *Tart) halt(ctx context.Context, name string, seconds int) {
 	t.mu.Lock()
 	cmd := t.running[name]
 	delete(t.running, name)
+	delete(t.vmPID, name)
 	t.mu.Unlock()
 	if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()

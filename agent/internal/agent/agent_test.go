@@ -38,6 +38,8 @@ type controlPlane struct {
 	conn   *websocket.Conn
 	msgs   chan map[string]any
 	hellos chan protocol.Hello
+	// beats has the latest heartbeats, which msgs leaves out; the oldest are dropped.
+	beats chan map[string]any
 	// away, while set, turns the agent away before it can connect, as an unreachable control
 	// plane would.
 	away atomic.Bool
@@ -45,7 +47,7 @@ type controlPlane struct {
 
 func newControlPlane(t *testing.T, id *identity.Identity) *controlPlane {
 	pubB, _ := base64.StdEncoding.DecodeString(id.PublicKey())
-	cp := &controlPlane{t: t, pub: pubB, msgs: make(chan map[string]any, 100), hellos: make(chan protocol.Hello, 10)}
+	cp := &controlPlane{t: t, pub: pubB, msgs: make(chan map[string]any, 100), hellos: make(chan protocol.Hello, 10), beats: make(chan map[string]any, 10)}
 	cp.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if cp.away.Load() {
 			http.Error(w, "away", http.StatusServiceUnavailable)
@@ -88,6 +90,13 @@ func newControlPlane(t *testing.T, id *identity.Identity) *controlPlane {
 			_ = json.Unmarshal(b, &m)
 			if m["type"] != "heartbeat" {
 				cp.msgs <- m
+				continue
+			}
+			select {
+			case cp.beats <- m:
+			default:
+				<-cp.beats
+				cp.beats <- m
 			}
 		}
 	}))

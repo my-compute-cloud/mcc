@@ -91,6 +91,9 @@ type Options struct {
 	// SlotDir holds the slots of VMs that are booted before their job (warm.go), on the volume
 	// of the job caches. Empty boots each VM for its job, with its shares then.
 	SlotDir string
+	// UsageEvery is how often a heartbeat carries a reading of the machine and its work. Zero
+	// is usageEvery.
+	UsageEvery time.Duration
 	// DataDir is a directory on the volume the agent keeps its VMs and images on, and CacheDir
 	// the one its owner put job caches in, for saying how full those volumes are. Empty says
 	// nothing of that volume.
@@ -133,6 +136,8 @@ type assignment struct {
 	reported bool
 	// tl is how long each stage of its start took.
 	tl *timeline
+	// meter measures what its work uses, once it has a machine and its executor can say.
+	meter *workMeter
 }
 
 // Agent is the one agent of a machine. What is true of the machine is here: how much runs at
@@ -498,15 +503,20 @@ func (c *cloud) heartbeat(ctx context.Context, every time.Duration) {
 	// The first heartbeat of a connection says how the machine is, and one about every minute
 	// after. The rest only keep the connection alive.
 	var measured time.Time
+	measureEvery := c.o.UsageEvery
+	if measureEvery == 0 {
+		measureEvery = usageEvery
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 			beat := &protocol.Heartbeat{Type: protocol.TypeHeartbeat}
-			if time.Since(measured) >= usageEvery {
+			if time.Since(measured) >= measureEvery {
 				measured = time.Now()
 				beat.Usage = nodeUsage(usageVolume{"data", c.o.DataDir}, usageVolume{"cache", c.o.CacheDir})
+				beat.Usage.Work = c.workSamples()
 			}
 			c.send(beat)
 			// Re-announce capacity when active hours start or end.
@@ -611,6 +621,7 @@ func (c *cloud) setState(id string, s protocol.AgentAssignmentState, reason stri
 	st := &protocol.Status{Type: protocol.TypeStatus, AssignmentID: id, State: s, Reason: reason}
 	if isTerminal(s) {
 		st.Code, st.ExitCode = as.code, as.exitCode
+		st.Usage = as.workUsage()
 	}
 	if as.tl != nil && (isTerminal(s) || s == protocol.AgentAssignmentStateRunning) {
 		st.Timings = as.tl.list()

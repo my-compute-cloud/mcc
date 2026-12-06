@@ -51,6 +51,17 @@ type Fake struct {
 	StartDelay time.Duration
 	// During is called in Exec, as what runs in the machine would do its work.
 	During func(h executor.Handle, script string)
+	// Using is what every running machine says it uses (executor.Metered).
+	Using executor.Usage
+}
+
+func (f *Fake) Usage(h executor.Handle) (executor.Usage, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.vms[h.AssignmentID]; !ok {
+		return executor.Usage{}, false
+	}
+	return f.Using, true
 }
 
 func New() *Fake {

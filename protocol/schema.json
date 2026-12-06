@@ -195,9 +195,40 @@
         "reason": { "type": "string" },
         "code": { "type": "string", "description": "Why it failed, for the control plane to act on: refused_policy (the host's own rules forbid it; trying again will not help), refused_capacity (no room just now), timeout (a task ran past its limit) or stopped (a task was stopped before it ended). Absent otherwise" },
         "exit_code": { "type": "integer", "description": "A task's exit code, when it ran to an exit. Absent means 0" },
-        "timings": { "type": "array", "items": { "$ref": "#/$defs/StageTiming" }, "description": "The stages of the start that have ended so far, in order, for whoever asks why a job was slow to start. Sent with running and with the last status" }
+        "timings": { "type": "array", "items": { "$ref": "#/$defs/StageTiming" }, "description": "The stages of the start that have ended so far, in order, for whoever asks why a job was slow to start. Sent with running and with the last status" },
+        "usage": { "$ref": "#/$defs/WorkUsage", "description": "What the work used in all. Sent with the last status, by an agent that measured it" }
       },
       "required": ["assignment_id", "state"]
+    },
+    "WorkUsage": {
+      "type": "object",
+      "description": "What one piece of work used: its VM, or its processes on the host.",
+      "properties": {
+        "cpu_milliseconds": { "type": "integer", "description": "CPU time, summed over all CPUs" },
+        "memory_peak_bytes": { "type": "integer", "description": "The most memory it held at once, as often as the agent looked" }
+      }
+    },
+    "WorkSample": {
+      "type": "object",
+      "description": "What one piece of work running now has used so far.",
+      "properties": {
+        "assignment_id": { "type": "string" },
+        "cpu_milliseconds": { "type": "integer", "description": "CPU time so far, summed over all CPUs: a counter for as long as the work runs" },
+        "memory_bytes": { "type": "integer", "description": "Memory it holds now" }
+      },
+      "required": ["assignment_id", "cpu_milliseconds", "memory_bytes"]
+    },
+    "GpuUsage": {
+      "type": "object",
+      "description": "One GPU of the machine, and how busy it is.",
+      "properties": {
+        "name": { "type": "string" },
+        "cores": { "type": "integer", "description": "GPU cores, where the system says (Apple silicon)" },
+        "utilization_percent": { "type": "integer", "description": "How busy it has been lately, as the system or its driver says" },
+        "memory_used_bytes": { "type": "integer", "description": "Its own memory in use. Absent where it shares the machine's memory (Apple silicon)" },
+        "memory_total_bytes": { "type": "integer" }
+      },
+      "required": ["name"]
     },
     "CpuTime": {
       "type": "object",
@@ -231,7 +262,9 @@
         "swap_used_bytes": { "type": "integer" },
         "memory_pressure": { "type": "string", "enum": ["normal", "warning", "critical"], "description": "The system's own word on how short of memory it is, where it gives one (macOS)" },
         "memory_stall_milliseconds": { "type": "integer", "description": "Time some work waited for memory, a counter, where the system counts it (Linux pressure stall information)" },
-        "volumes": { "type": "array", "items": { "$ref": "#/$defs/VolumeUsage" }, "description": "The volumes the agent keeps its VMs, images and caches on, each once" }
+        "volumes": { "type": "array", "items": { "$ref": "#/$defs/VolumeUsage" }, "description": "The volumes the agent keeps its VMs, images and caches on, each once" },
+        "gpus": { "type": "array", "items": { "$ref": "#/$defs/GpuUsage" } },
+        "work": { "type": "array", "items": { "$ref": "#/$defs/WorkSample" }, "description": "The work running now that the agent could measure, for this cloud" }
       }
     },
     "Heartbeat": {
