@@ -16,8 +16,9 @@ import (
 	"github.com/my-compute-cloud/mcc/agent/internal/protocol"
 )
 
-// xcodeTimeout bounds copying Xcode into a base and setting it up.
-const xcodeTimeout = 45 * time.Minute
+// xcodeTimeout bounds copying Xcode into a base and setting it up, the Metal Toolchain's
+// download included.
+const xcodeTimeout = 60 * time.Minute
 
 // xcodeScript runs in the guest, with an archive of the host's Xcode on its standard input.
 // It is fixed: nothing from the control plane reaches it.
@@ -34,8 +35,44 @@ sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
 sudo xcodebuild -license accept
 sudo xcodebuild -runFirstLaunch
 xcodebuild -version
-sync
 `
+
+// metalToolchainScript follows xcodeScript when the host adds the Metal Toolchain too. Since
+// Xcode 26 the toolchain is a separate download, which Apple's licence keeps out of images as
+// it does Xcode, so without it every job that compiles a shader would download it again.
+//
+// It is a cryptex that cryptexd mounts a little after the download ends, so the script waits
+// until the compiler runs, not only until xcodebuild calls it installed. A job's clone needs no
+// such wait: there the first xcrun metal mounts it and runs, in about three seconds just after
+// boot.
+const metalToolchainScript = `for try in 1 2 3; do
+  xcodebuild -downloadComponent MetalToolchain && break
+  [ "$try" = 3 ] && { echo "downloading the Metal Toolchain failed"; exit 1; }
+  sleep 10
+done
+deadline=$((SECONDS + 300))
+until status=$(xcodebuild -showComponent MetalToolchain 2>&1 || true)
+  grep -q '^Status: installed' <<<"$status" && xcrun -sdk macosx metal --version 2>/dev/null; do
+  if [ "$SECONDS" -ge "$deadline" ]; then
+    echo "$status"
+    echo "the Metal Toolchain was downloaded but did not start working in 5 minutes: $(xcrun -sdk macosx metal --version 2>&1 | tail -1)"
+    exit 1
+  fi
+  xcrun --kill-cache || true
+  sleep 1
+done
+`
+
+// metalToolchainGB is room for the Metal Toolchain, which keeps its 840 MB download on disk.
+const metalToolchainGB = 2
+
+// guestScript is what runs in the guest to set Xcode up.
+func (t *Tart) guestScript() string {
+	if t.MetalToolchain {
+		return xcodeScript + metalToolchainScript + "sync\n"
+	}
+	return xcodeScript + "sync\n"
+}
 
 type xcodeInfo struct {
 	version, build string
@@ -104,12 +141,17 @@ func (t *Tart) installXcode(ctx context.Context, vm string) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, xcodeTimeout)
 	defer cancel()
-	t.Log.Info("adding the host's Xcode to the image", "xcode", x.version, "build", x.build)
+	t.Log.Info("adding the host's Xcode to the image", "xcode", x.version, "build", x.build, "metal_toolchain", t.MetalToolchain)
 	started := time.Now()
 
-	// Room for the copy, with some to spare for what first launch installs.
+	// Room for the copy, with some to spare for what first launch installs, and for the
+	// Metal Toolchain.
+	grow := dirGB(t.Xcode) + 5
+	if t.MetalToolchain {
+		grow += metalToolchainGB
+	}
 	if disk := t.diskGB(ctx, vm); disk > 0 {
-		if _, err := t.run(ctx, "set", vm, "--disk-size", fmt.Sprint(disk+dirGB(t.Xcode)+5)); err != nil {
+		if _, err := t.run(ctx, "set", vm, "--disk-size", fmt.Sprint(disk+grow)); err != nil {
 			return err
 		}
 	}
@@ -130,7 +172,7 @@ func (t *Tart) installXcode(ctx context.Context, vm string) error {
 		return fmt.Errorf("reading %s: %w", t.Xcode, err)
 	}
 	var out bytes.Buffer
-	code, err := t.Exec(ctx, executor.Handle{Name: vm}, executor.Command{Script: xcodeScript, Stdin: stream, Output: &out})
+	code, err := t.Exec(ctx, executor.Handle{Name: vm}, executor.Command{Script: t.guestScript(), Stdin: stream, Output: &out})
 	// If the guest stopped reading early, this ends the archive rather than waiting on it.
 	_ = stream.Close()
 	archived := archive.Wait()

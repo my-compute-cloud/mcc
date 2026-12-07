@@ -18,11 +18,12 @@ import (
 // TestRealVM runs against real Tart VMs, which takes minutes and tens of gigabytes, so it
 // only runs when asked:
 //
-//	MCC_TART_IMAGE=<local VM or registry image> [MCC_TART_XCODE=/Applications/Xcode.app] go test -run RealVM -v -timeout 2h ./internal/executor/tart
+//	MCC_TART_IMAGE=<local VM or registry image> [MCC_TART_XCODE=/Applications/Xcode.app [MCC_TART_METAL_TOOLCHAIN=0]] go test -run RealVM -v -timeout 2h ./internal/executor/tart
 //	MCC_TART_IMAGE=<Linux image> MCC_TART_PLATFORM=linux [MCC_TART_PRELOAD=mysql:8.4,redis:8] go test ...
 //
-// It prepares the image, with the host's Xcode or the container images if named, starts a job
-// VM with a larger disk and a writable cache share, and checks them from inside the VM.
+// It prepares the image, with the host's Xcode (and its Metal Toolchain unless left out) or the
+// container images if named, starts a job VM with a larger disk and a writable cache share, and
+// checks them from inside the VM.
 func TestRealVM(t *testing.T) {
 	source := os.Getenv("MCC_TART_IMAGE")
 	if source == "" {
@@ -30,6 +31,7 @@ func TestRealVM(t *testing.T) {
 	}
 	tt := New(slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	tt.Xcode = os.Getenv("MCC_TART_XCODE")
+	tt.MetalToolchain = tt.Xcode != "" && os.Getenv("MCC_TART_METAL_TOOLCHAIN") != "0"
 	if list := os.Getenv("MCC_TART_PRELOAD"); list != "" {
 		tt.Preload = strings.Split(list, ",")
 	}
@@ -62,7 +64,17 @@ func TestRealVM(t *testing.T) {
 	t.Cleanup(func() { _ = tt.Stop(context.Background(), h) })
 
 	script := `set -euo pipefail
-# The guest grows its volume just after boot; a little goes to other partitions.
+`
+	if tt.MetalToolchain {
+		// First, before anything has had time to mount it: a job must find the compiler at once.
+		script += `if M=$(xcrun -sdk macosx metal --version 2>&1); then echo "metal_at_boot=${M%%$'\n'*}"; else echo "metal_missing_at_boot=$M"; fi
+xcodebuild -showComponent MetalToolchain | grep '^Status:'
+D=$(mktemp -d)
+printf 'kernel void twice(device float *a [[buffer(0)]], uint i [[thread_position_in_grid]]) { a[i] *= 2; }\n' > "$D/k.metal"
+xcrun -sdk macosx metal -c "$D/k.metal" -o "$D/k.air" && xcrun -sdk macosx metallib "$D/k.air" -o "$D/k.metallib" && echo "metallib_bytes=$(stat -f %z "$D/k.metallib")"
+`
+	}
+	script += `# The guest grows its volume just after boot; a little goes to other partitions.
 for i in $(seq 1 30); do
   GB=$(( $(diskutil info -plist / | plutil -extract APFSContainerSize raw -o - -) / 1000000000 ))
   [ "$GB" -ge ` + fmt.Sprint(want-2) + ` ] && break
@@ -109,6 +121,9 @@ echo "sdk=$(xcrun --sdk macosx --show-sdk-version)"
 	}
 	if tt.Xcode != "" && !strings.Contains(got, "built with swiftc") {
 		t.Error("the Xcode in the VM could not build a program")
+	}
+	if tt.MetalToolchain && (!strings.Contains(got, "metal_at_boot=Apple metal") || !strings.Contains(got, "metallib_bytes=")) {
+		t.Error("the job VM could not compile a Metal shader as soon as it booted")
 	}
 	if b, _ := os.ReadFile(filepath.Join(cacheDir, "from-guest")); string(b) != "guest\n" {
 		t.Errorf("the host does not see what the job wrote: %q", b)

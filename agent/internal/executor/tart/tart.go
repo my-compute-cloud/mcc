@@ -51,6 +51,8 @@ type Tart struct {
 	BootTimeout time.Duration
 	// Xcode is the host's Xcode.app to copy into every macOS base, or "" for none.
 	Xcode string
+	// MetalToolchain also installs Apple's Metal Toolchain wherever Xcode is added.
+	MetalToolchain bool
 	// Preload lists container images to pull into every Linux base.
 	Preload []string
 
@@ -80,8 +82,8 @@ func BaseName(source string) string {
 }
 
 // base is the local VM jobs clone from. Its name also covers what this host adds to the image,
-// so that a change to that (another Xcode, or none) makes a new base rather than reusing one
-// with the wrong contents.
+// so that a change to that (another Xcode, with or without the Metal Toolchain, or none) makes
+// a new base rather than reusing one with the wrong contents.
 func (t *Tart) base(ctx context.Context, image protocol.ImageSpec) (string, error) {
 	// A job VM or a base is not an image, whoever asks: one holds another job's work, and the
 	// name of one not yet made would be cloned the moment it appears.
@@ -99,7 +101,12 @@ func (t *Tart) base(ctx context.Context, image protocol.ImageSpec) (string, erro
 	if err != nil {
 		return "", err
 	}
-	h := sha256.Sum256([]byte(t.Xcode + "\n" + x.build))
+	key := t.Xcode + "\n" + x.build
+	if t.MetalToolchain {
+		// Only when it is installed, so a host that opts out keeps the bases it has.
+		key += "\nMetalToolchain"
+	}
+	h := sha256.Sum256([]byte(key))
 	return name + "-x" + hex.EncodeToString(h[:])[:8], nil
 }
 

@@ -3,6 +3,8 @@ package tart
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
 	"log/slog"
 	"os"
@@ -35,7 +37,10 @@ case "$1" in
   run) sleep 30 ;;
   exec)
     case "$*" in
-      *xcode-select*) cat > /dev/null; exit 0 ;;
+      *xcode-select*)
+        cat > /dev/null
+        case "$*" in *"downloadComponent MetalToolchain"*) [ -e "` + dir + `/metal-fails" ] && { echo "the Metal Toolchain was downloaded but did not start working in 5 minutes"; exit 1; } ;; esac
+        exit 0 ;;
       *"docker pull"*) cat > "` + dir + `/preloaded"; exit 0 ;;
     esac
     if [ "$2" = "-i" ]; then read -r line; echo "stdin:$line"; echo "Running job: build"; exit 3; fi ;;
@@ -315,6 +320,7 @@ func TestXcodeIsCopiedIntoTheBaseOnce(t *testing.T) {
 	tt, logf := stubTart(t)
 	ctx := context.Background()
 	tt.Xcode = fakeXcode(t, "27B52")
+	tt.MetalToolchain = true
 	img := protocol.ImageSpec{Name: "tahoe", Source: "ghcr.io/x:tahoe", Platform: "darwin"}
 	plain := BaseName(img.Source)
 	// A base from before the owner asked for Xcode.
@@ -332,9 +338,12 @@ func TestXcodeIsCopiedIntoTheBaseOnce(t *testing.T) {
 	}
 	got := strings.Join(calls(t, logf), "\n")
 	for _, want := range []string{
-		"set " + base + "-next --disk-size 56", // 50, an empty Xcode rounded up to 1, and 5 spare
+		"set " + base + "-next --disk-size 58", // 50, an empty Xcode rounded up to 1, 5 spare, 2 for Metal
 		"run " + base + "-next --no-graphics",
 		"exec -i " + base + "-next /bin/bash -c set -euo pipefail",
+		"xcodebuild -runFirstLaunch",
+		"xcodebuild -downloadComponent MetalToolchain",
+		"xcrun -sdk macosx metal --version",
 		"stop " + base + "-next --timeout 60",
 		"rename " + base + "-next " + base,
 		"delete " + plain,
@@ -364,6 +373,59 @@ func TestXcodeIsCopiedIntoTheBaseOnce(t *testing.T) {
 	// Linux images are left alone.
 	if b, _ := tt.base(ctx, protocol.ImageSpec{Source: "ghcr.io/x:linux", Platform: "linux"}); b != BaseName("ghcr.io/x:linux") {
 		t.Errorf("linux base %q", b)
+	}
+}
+
+// A host that opts out of the Metal Toolchain neither downloads it nor gives up the bases it
+// made before the toolchain was added; one that has it gets a base of its own.
+func TestMetalToolchainCanBeLeftOut(t *testing.T) {
+	tt, logf := stubTart(t)
+	ctx := context.Background()
+	tt.Xcode = fakeXcode(t, "27B52")
+	img := protocol.ImageSpec{Name: "tahoe", Source: "ghcr.io/x:tahoe", Platform: "darwin"}
+	without, _ := tt.base(ctx, img)
+	// The name a base with Xcode had before the Metal Toolchain was added: unchanged.
+	h := sha256.Sum256([]byte(tt.Xcode + "\n27B52"))
+	if want := BaseName(img.Source) + "-x" + hex.EncodeToString(h[:])[:8]; without != want {
+		t.Errorf("base without the Metal Toolchain %q, was %q", without, want)
+	}
+	if err := tt.Prepare(ctx, img); err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Join(calls(t, logf), "\n")
+	if strings.Contains(got, "MetalToolchain") {
+		t.Errorf("downloaded the Metal Toolchain although the host opted out:\n%s", got)
+	}
+	if !strings.Contains(got, "--disk-size 56") {
+		t.Errorf("disk grown for the Metal Toolchain although it is left out:\n%s", got)
+	}
+
+	tt.MetalToolchain = true
+	with, _ := tt.base(ctx, img)
+	if with == without || tt.Ready(ctx, img) {
+		t.Fatalf("a base without the Metal Toolchain (%q) counted as one with it (%q)", without, with)
+	}
+}
+
+func TestMetalToolchainFailureFailsPrepare(t *testing.T) {
+	tt, logf := stubTart(t)
+	ctx := context.Background()
+	tt.Xcode = fakeXcode(t, "27B52")
+	tt.MetalToolchain = true
+	if err := os.WriteFile(filepath.Join(filepath.Dir(logf), "metal-fails"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	img := protocol.ImageSpec{Name: "tahoe", Source: "ghcr.io/x:tahoe", Platform: "darwin"}
+	err := tt.Prepare(ctx, img)
+	if err == nil || !strings.Contains(err.Error(), "Metal Toolchain") {
+		t.Fatalf("err = %v", err)
+	}
+	if tt.Ready(ctx, img) {
+		t.Error("a base whose Metal Toolchain failed counted as ready")
+	}
+	base, _ := tt.base(ctx, img)
+	if got := strings.Join(calls(t, logf), "\n"); !strings.Contains(got, "delete "+base+"-next") || strings.Contains(got, "rename "+base+"-next") {
+		t.Errorf("the failed base was not thrown away:\n%s", got)
 	}
 }
 

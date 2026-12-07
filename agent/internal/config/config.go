@@ -120,6 +120,9 @@ type Policy struct {
 	// Xcode is the path of an Xcode.app on this host to copy into macOS images, so that jobs
 	// have Xcode although the image was published without it. Empty copies nothing.
 	Xcode string `json:"xcode"`
+	// XcodeMetalToolchain also installs Apple's Metal Toolchain, which Xcode 26 and later
+	// download separately, wherever Xcode is added. Nil means yes.
+	XcodeMetalToolchain *bool `json:"xcode_metal_toolchain"`
 	// PreloadImages are container images to pull into Linux images on this host, so that jobs
 	// start their containers and services without pulling them: for example "mysql:8.4".
 	PreloadImages []string `json:"preload_images"`
@@ -499,6 +502,9 @@ func boolOr(p *bool, d bool) bool {
 func (p Policy) StayAwakeEnabled() bool    { return boolOr(p.StayAwake, true) }
 func (p Policy) NetworkIsolation() bool    { return boolOr(p.IsolateNetwork, true) }
 func (p Policy) SharedRunnerEnabled() bool { return boolOr(p.SharedRunner, true) }
+func (p Policy) MetalToolchainEnabled() bool {
+	return p.Xcode != "" && boolOr(p.XcodeMetalToolchain, true)
+}
 
 // WarmVMsMax is the most warm VMs the owner allows: never more than max_vms.
 func (p Policy) WarmVMsMax() int {

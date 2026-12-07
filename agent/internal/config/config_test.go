@@ -184,6 +184,22 @@ func TestLoadPolicyDefaultsAndFile(t *testing.T) {
 	}
 }
 
+func TestMetalToolchainComesWithXcodeUnlessLeftOut(t *testing.T) {
+	no := false
+	for _, c := range []struct {
+		p    Policy
+		want bool
+	}{
+		{Policy{}, false},
+		{Policy{Xcode: "/Applications/Xcode.app"}, true},
+		{Policy{Xcode: "/Applications/Xcode.app", XcodeMetalToolchain: &no}, false},
+	} {
+		if got := c.p.MetalToolchainEnabled(); got != c.want {
+			t.Errorf("%+v: %v", c.p, got)
+		}
+	}
+}
+
 func TestState(t *testing.T) {
 	dir := t.TempDir()
 	if _, err := LoadState(dir); err == nil {

@@ -26,13 +26,14 @@ import (
 // runs the macOS entry command in it with the runner swapped for checks of what the job finds.
 // It takes a few minutes and one of the host's two macOS VMs, so it only runs when asked:
 //
-//	MCC_TART_IMAGE=<registry image> [MCC_TART_XCODE=/Applications/Xcode.app] \
+//	MCC_TART_IMAGE=<registry image> [MCC_TART_XCODE=/Applications/Xcode.app [MCC_TART_METAL_TOOLCHAIN=0]] \
 //	  MCC_TART_RUNNER=<runner directory> MCC_TART_DIR=<directory> \
 //	  go test -run RealTartWarmVM -v -timeout 30m ./internal/agent
 //
 // The image must be prepared already, with what the host's agent adds to it: MCC_TART_XCODE is
-// the policy's xcode. The test does not prepare it, because preparing an image deletes its other
-// bases, and on a host that runs an agent one of those is the agent's.
+// the policy's xcode, and MCC_TART_METAL_TOOLCHAIN=0 says its xcode_metal_toolchain is false.
+// The test does not prepare it, because preparing an image deletes its other bases, and on a
+// host that runs an agent one of those is the agent's.
 //
 // MCC_TART_DIR holds the caches and slots, and must be somewhere Tart may share from. With the
 // host's Nix store present it is shared in too, and the check reads a path of the host's
@@ -53,6 +54,7 @@ func TestRealTartWarmVM(t *testing.T) {
 	ex := tart.New(log)
 	ex.Dir = filepath.Join(dir, "tart")
 	ex.Xcode = os.Getenv("MCC_TART_XCODE")
+	ex.MetalToolchain = ex.Xcode != "" && os.Getenv("MCC_TART_METAL_TOOLCHAIN") != "0"
 	// Before the agent starts: it prepares a pool's image when it connects.
 	if !ex.Ready(ctx, image) {
 		t.Fatal("the image is not prepared with what MCC_TART_XCODE says the host adds; run the agent, or name its Xcode")

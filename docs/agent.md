@@ -321,6 +321,7 @@ ignored the report would only be refused.
 | `image_refresh_hours` | 24 | Re-pull images this often; 0 disables |
 | `disk_gb` | the image's size | Disk size of each VM. A disk can grow but not shrink, so a value below the image's is ignored. The space is only used as a job fills it. |
 | `xcode` | none | Path of an Xcode.app on this host to copy into macOS images; see below. Mac hosts only. |
+| `xcode_metal_toolchain` | true | With `xcode`, also install Apple's Metal Toolchain in those images; see below |
 | `preload_images` | none | Container images to pull into Linux images on this host; see below |
 | `cache_dir` | none | Host directory where jobs keep downloads between runs; see below |
 | `cache_scope` | `runner` | Who shares a cache: `runner` or `host` |
@@ -367,12 +368,19 @@ included, and still lets GitHub jobs run on the host itself where `host_tasks` a
 Images that anyone may download cannot contain Xcode, because Apple's licence does not allow
 passing it on. With `"xcode": "/Applications/Xcode.app"` the agent adds your own copy instead:
 when it prepares an image, it boots the image once, copies that Xcode onto the VM's disk,
-selects it, accepts the licence, runs Xcode's first-launch setup, and shuts
-the VM down. Jobs clone the result, so they pay nothing for it.
+selects it, accepts the licence, runs Xcode's first-launch setup, installs the Metal
+Toolchain, and shuts the VM down. Jobs clone the result, so they pay nothing for it.
 
 - It takes a few minutes per image, and again when the image or the host's Xcode changes. The
   host is not ready for the pool until it is done.
-- The VM's disk is grown by Xcode's size plus 5 GB.
+- The VM's disk is grown by Xcode's size plus 5 GB, and 2 GB more for the Metal Toolchain.
+- The Metal Toolchain, which compiles Metal shaders (`xcrun metal`), is a separate download
+  since Xcode 26, and may not be passed on either. The agent downloads it in the VM with
+  `xcodebuild -downloadComponent MetalToolchain` (about 840 MB, matched to that Xcode) and
+  waits until `xcrun -sdk macosx metal --version` runs, so a job finds the compiler
+  without downloading it. If it cannot, the image is not prepared and the agent logs why. A
+  host whose jobs never compile shaders can leave it out with
+  `"xcode_metal_toolchain": false`; turning it on or off prepares the image again.
 - Simulator runtimes are not copied. A job that needs one downloads it with
   `xcodebuild -downloadPlatform iOS`.
 - The image must allow `sudo` without a password, as ours and Cirrus Labs' do, and its macOS
@@ -487,7 +495,7 @@ makes for each VM, and only that key), and Docker if jobs use `container:` or `s
 |---|---|---|
 | Guests | macOS and Linux, arm64 | Linux, of the host's architecture |
 | Limit | Two macOS guests; Linux guests up to `max_vms` | `max_vms` |
-| `xcode` | Copies the host's Xcode into macOS images | Ignored |
+| `xcode`, `xcode_metal_toolchain` | Copies the host's Xcode, and the Metal Toolchain, into macOS images | Ignored |
 | `preload_images`, `cache_dir`, `disk_gb` | As described here | The same |
 | `stay_awake` | Holds off sleep | Does nothing |
 | Network isolation | Tart's Softnet, when set up | Not available yet: see below |

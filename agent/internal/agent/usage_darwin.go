@@ -23,14 +23,17 @@ func loadAverage() (float64, bool) {
 	return float64(binary.LittleEndian.Uint32(b[0:4])) / float64(scale), true
 }
 
-// memory reads the machine's memory and how much of it new work could have, in bytes: pages
-// that are free, or hold only what can be read again or thrown away. Then swap, and the
-// kernel's own word on memory pressure.
+// memory reads the machine's memory and how much of it new work could have, in bytes, as
+// Activity Monitor counts it: what is not app memory, wired or compressed. That is the pages
+// that are free, those that hold files (macOS keeps little free and caches files in the rest,
+// giving them up as soon as anything needs the room), and those that apps said may be thrown
+// away. Read-ahead (speculative) pages hold files too, and are already among the file pages.
+// Then swap, and the kernel's own word on memory pressure.
 func memory() (m memoryReading) {
 	m.total, _ = unix.SysctlUint64("hw.memsize")
 	var pages uint64
 	ok := true
-	for _, name := range []string{"vm.page_free_count", "vm.page_speculative_count", "vm.page_purgeable_count"} {
+	for _, name := range []string{"vm.page_free_count", "vm.page_pageable_external_count", "vm.page_purgeable_count"} {
 		// A count is 4 bytes on some systems and 8 on others.
 		b, err := unix.SysctlRaw(name)
 		switch {
@@ -43,7 +46,7 @@ func memory() (m memoryReading) {
 		}
 	}
 	if ok {
-		m.available = pages * uint64(unix.Getpagesize())
+		m.available = min(pages*uint64(unix.Getpagesize()), m.total)
 	}
 	// struct xsw_usage { u_int64_t xsu_total, xsu_avail, xsu_used; ... }
 	if b, err := unix.SysctlRaw("vm.swapusage"); err == nil && len(b) >= 24 {

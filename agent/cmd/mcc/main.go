@@ -649,6 +649,7 @@ func newExecutor(dir string, policy config.Policy, log *slog.Logger) (executor.E
 		t := tart.New(log)
 		t.Dir = filepath.Join(dir, "tart")
 		t.Xcode = policy.Xcode
+		t.MetalToolchain = policy.MetalToolchainEnabled()
 		t.Preload = policy.PreloadImages
 		return t, nil
 	case "kvm":
