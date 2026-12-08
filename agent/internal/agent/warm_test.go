@@ -242,15 +242,19 @@ func TestAWarmVMOfAnOlderImageIsNotGivenAJob(t *testing.T) {
 	w.warmFor(t, true)
 	old := warmIDs(w.f)[0]
 
+	ran := len(w.f.Commands(old)) // its warm-up
 	w.f.SetVersion("v2")
 	w.cp.send(startMsg("a1"))
 	w.cp.next(status("a1", "finished"))
-	if started, _ := w.f.Snapshot(); !slices.Contains(started, "a1") {
+	// The job runs in a VM of the newer image: one booted for it, or a newer warm VM if the
+	// pool had already replaced the older one, which anything that refills it may do first
+	// (the other image becoming ready does, on a busy machine).
+	if len(w.f.Commands(old)) != ran {
 		t.Fatal("the job was given a VM of the older image")
 	}
 	waitFor(t, "the older warm VM stopped and a new one booted", func() bool {
 		_, stopped := w.f.Snapshot()
-		return slices.Contains(stopped, old) && len(warmIDs(w.f)) == 2
+		return slices.Contains(stopped, old) && len(warmIDs(w.f)) >= 2
 	})
 }
 
