@@ -522,7 +522,8 @@ A job's VM is deleted when the job ends, and its downloads with it. With `cache_
 job gets one subdirectory of it as a writable share, and the entry command sets `MCC_CACHE_DIR`
 to it. What uses it is up to the image: ours points the download caches of npm, Yarn, pip, uv,
 Go modules, NuGet and Homebrew there, in `/etc/mcc/job-env`, which the entry command reads if
-the image has it. Rust is the agent's own doing, in any image: see [Rust](#rust). A declared
+the image has it. Rust and git checkouts are the agent's own doing, in any image: see
+[Rust](#rust) and [Git checkouts](#git-checkouts). A declared
 task gets a cache only if its policy gives it one: see [A cache for a task](#a-cache-for-a-task).
 
 This is the one way a job can leave something for a later job, so decide who shares:
@@ -612,6 +613,57 @@ other compiled until it has ended. When both end, the files of each are kept, th
 they share a name. For downloads and for sccache that is safe: their files are named by what
 they hold. A shared target directory can end up with one job's final binary beside the
 other's record of it, which costs the next build a rebuild of that crate.
+
+### Git checkouts
+
+A new VM has no checkout, so a stock `actions/checkout` downloads the whole tree of the commit
+it checks out, every job: for a repository with large assets, hundreds of megabytes and a
+minute or two. With a cache, a job's checkout downloads only the objects no earlier job had.
+Nothing is needed in the workflow or the image, only git 2.31 or later in the job.
+
+The cache holds one store of git objects, `$MCC_CACHE_DIR/git/objects.git`, for every
+repository that shares the cache: objects are named by what they hold, so one repository's
+cannot be mistaken for another's. Before the runner starts, the entry command:
+
+- sets `GIT_ALTERNATE_OBJECT_DIRECTORIES` to the store's objects, so that every repository the
+  job's git touches has them as well as its own;
+- sets `core.alternateRefsCommand`, through `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>` and
+  `GIT_CONFIG_VALUE_<n>` (after any the job's environment already has), to a script that
+  lists the commits the store holds. Git tells GitHub it has those commits, and GitHub leaves
+  out what they hold.
+
+When the runner has exited, the entry command looks for repositories in the runner's work
+folder, `_work` (not in `_actions`, `_temp` or `_tool`), and for each:
+
+- copies into the store the objects the checkout has itself, as pack files; what it borrowed
+  from the store is there already;
+- records the commit it has checked out, a few for each repository. A checkout of depth 1,
+  `actions/checkout`'s default, has the commit's tree but none of its history. Its commit
+  is offered to a later fetch only if that fetch is also of depth 1: a server takes a commit
+  as meaning its whole history, and a fetch that takes history and is offered such a commit
+  would leave the history out, succeed, and leave the repository broken. The script tells by
+  the arguments of the git that runs it (`--depth=1`). A checkout with history
+  (`fetch-depth: 0`) is offered to every fetch.
+
+No credentials are involved: each job's own fetch downloads, with its own token. A partial
+clone (`filter:`) is not copied. Jobs on the host itself get the same, with the host's git.
+
+What to know:
+
+- **Git run without the job's environment** cannot read objects that are only in the store.
+  That is git run with `sudo` or `env -i`, and a repository's `.git` copied somewhere else,
+  such as into a Docker build context, and read there. Run `git repack -a -d` in the
+  repository first: it copies what it borrowed into the repository's own objects. Steps of a
+  [container job](https://docs.github.com/en/actions/using-jobs/running-jobs-in-a-container)
+  do not get the variables and check out as before.
+- **The store only grows.** Each job that downloaded something adds a pack file. Nothing
+  trims the store but `cache_max_gb`, which deletes a repository's whole cache when it is the
+  least recently used. On a Mac, deleting packs from inside a job would not help: what a job
+  deletes in its clone of the cache is not deleted from the cache.
+- **The first job** downloads as before, and the time to copy its objects into the store comes
+  after it, while its VM still holds a slot: a few seconds for a few hundred megabytes.
+- Two jobs at once on a Mac do not see what the other adds until it has ended, as for every
+  other part of the cache.
 
 ## Nix
 

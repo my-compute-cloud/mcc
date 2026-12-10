@@ -180,11 +180,13 @@ echo "` + stageMarker + stageNixSetup + `"
 fi
 # After the image's own say, which may have set where cargo's home is.
 ` + rustCache + `mcc_rust_cache link || true
+` + gitStore + `mcc_git_store "$HOME" || true
 echo "` + stageMarker + stageRunnerConnect + `"
 cd "$RUNNER"
 # Not exec: when the job has ended, what it fetched is kept for the next one.
 rc=0
 ./run.sh --jitconfig "$JIT" || rc=$?
+mcc_git_keep "$RUNNER/_work" || true
 mcc_nix_keep || true
 exit $rc
 `
@@ -222,11 +224,13 @@ echo "` + stageMarker + stageNixSetup + `"
 fi
 # After the image's own say, which may have set where cargo's home is.
 ` + rustCache + `mcc_rust_cache link || true
+` + gitStore + `mcc_git_store "$HOME" || true
 echo "` + stageMarker + stageRunnerConnect + `"
 cd "$RUNNER"
 # Not exec: when the job has ended, what it fetched is kept for the next one.
 rc=0
 ./run.sh --jitconfig "$JIT" || rc=$?
+mcc_git_keep "$RUNNER/_work" || true
 mcc_nix_keep || true
 exit $rc
 `
@@ -238,10 +242,15 @@ exit $rc
 const hostRunnerScript = `set -euo pipefail
 IFS= read -r JIT
 ` + rustCache + `mcc_rust_cache || true
+` + gitStore + `mcc_git_store "$MCC_JOB_DIR" || true
 cd "$MCC_JOB_DIR/` + runnerShare + `"
 export ACTIONS_RUNNER_INPUT_JITCONFIG="$JIT"
 unset JIT
-exec ./run.sh
+# Not exec: when the job has ended, what it fetched is kept for the next one.
+rc=0
+./run.sh || rc=$?
+mcc_git_keep "$MCC_JOB_DIR/` + runnerShare + `/_work" || true
+exit $rc
 `
 
 // HostEntryScript is the fixed entry command of the github-runner workload on the host itself.
