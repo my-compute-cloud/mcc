@@ -55,6 +55,9 @@ unit for Linux hosts; see [docs/agent.md](docs/agent.md).
 Then add the host from the dashboard at <https://mycompute.cloud/dashboard>, which gives you a
 single-use `mcc enroll` command, and start it with `mcc run`.
 
+A Terraform provider, for keeping a cloud's images, pools and the hosts in each in a
+configuration, is in [terraform-provider-mcc](terraform-provider-mcc/README.md).
+
 ## Verify a download
 
 The Mac binary is signed with an Apple Developer ID and notarized by Apple, and every release

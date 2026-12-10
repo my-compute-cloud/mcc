@@ -1,0 +1,115 @@
+# Terraform provider for My Compute Cloud
+
+Manages a cloud's images, its pools and which hosts are in each pool, from Terraform or
+OpenTofu. It does what `mcc image` and `mcc pool` do, kept in a configuration.
+
+Two things stay outside it:
+
+- **Hosts.** A host joins a cloud by enrolling its agent (`mcc enroll`). Terraform finds it
+  with `data "mcc_host"` and puts it in pools; it does not make or revoke it.
+- **What a host allows.** That is its owner's policy, on the host (`policy.json`, or
+  `services.mcc.policy` in the nix-darwin module). A pool asks for warm VMs; each host keeps
+  no more than the `warm_vms` its policy allows.
+
+## Example: two warm Ubuntu VMs on a Mac
+
+```hcl
+terraform {
+  required_providers {
+    mcc = { source = "my-compute-cloud/mcc" }
+  }
+}
+
+provider "mcc" {}
+
+resource "mcc_image" "ubuntu" {
+  name     = "ubuntu-24.04"
+  source   = "ghcr.io/cirruslabs/ubuntu:24.04"
+  platform = "linux"
+}
+
+data "mcc_host" "studio" {
+  name = "studio"
+}
+
+resource "mcc_pool" "linux" {
+  name     = "linux"
+  label    = "mcc-ubuntu-latest" # runs-on: mcc-ubuntu-latest
+  image_id = mcc_image.ubuntu.id
+  warm_vms = 2
+}
+
+resource "mcc_pool_host" "studio" {
+  pool_id = mcc_pool.linux.id
+  host_id = data.mcc_host.studio.id
+}
+```
+
+The host keeps both only if its policy allows two warm VMs: `warm_vms`, which is `max_vms`
+unless set, must be 2 or more, and the policy must take the image.
+
+A pool's label cannot be one of GitHub's own runners' (`ubuntu-latest`, `macos-15`, ...): a
+runner of ours with such a label would be handed jobs written for GitHub's machines.
+
+## Signing in
+
+The provider acts with, in order:
+
+1. `server` and `token` in the provider block;
+2. `MCC_SERVER_URL` and `MCC_API_TOKEN`;
+3. the sign-in `mcc auth login` saved on this machine.
+
+A token made with `scopes` cannot manage pools; use one without. Changing a pool needs a
+token of its creator or an admin of the cloud, and putting a host in a pool one that manages
+both ([roles](https://mycompute.cloud/docs/clouds.html#roles)).
+
+## Resources
+
+| | |
+|---|---|
+| `mcc_image` | `name`, `source`, `platform` (`darwin` or `linux`; changing it makes a new image), `host_sources` (by host system) |
+| `mcc_pool` | `name`, `label` (changing it makes a new pool), `isolation` (`vm` or `host`; likewise), `image_id`, `warm_vms` (0 to 8), `spill_after_seconds` |
+| `mcc_pool_host` | `pool_id`, `host_id`, `priority` (higher is preferred) |
+| `data "mcc_host"` | by `name`: `id`, `platform_os`, `platform_arch`, `connected`, `pools` |
+| `data "mcc_image"` | by `name`: `id`, `source`, `platform`, `host_sources` |
+
+What each setting does is in [Pools](https://mycompute.cloud/docs/pools.html): [warm
+VMs](https://mycompute.cloud/docs/pools.html#warm) and [preferring a
+host](https://mycompute.cloud/docs/pools.html#priority).
+
+Existing ones can be imported: `terraform import mcc_pool.linux linux` (an id or a name),
+`terraform import mcc_image.ubuntu ubuntu-24.04`, and
+`terraform import mcc_pool_host.studio linux/studio` (pool, then host).
+
+## Installing
+
+The provider is not in the Terraform registry. With Nix, add it to Terraform:
+
+```nix
+terraform.withPlugins (p: [ mcc.packages.${system}.terraform-provider ])
+```
+
+where `mcc` is the flake `github:my-compute-cloud/mcc`. `terraform init` then finds it at
+`my-compute-cloud/mcc` with nothing to download.
+
+Without Nix, build it and point Terraform at it in `~/.terraformrc`:
+
+```bash
+go build -o ~/.local/share/terraform-provider-mcc .
+```
+
+```hcl
+provider_installation {
+  dev_overrides {
+    "my-compute-cloud/mcc" = "/Users/you/.local/share"
+  }
+  direct {}
+}
+```
+
+With `dev_overrides`, skip `terraform init` for this provider.
+
+## Testing
+
+The provider is tested by applying configurations through it with `terraform` against the
+control plane, before each change is published here.

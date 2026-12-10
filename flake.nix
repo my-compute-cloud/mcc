@@ -61,9 +61,16 @@
               sourceProvenance = [ pkgs.lib.sourceTypes.binaryNativeCode ];
             };
           };
+          # The Terraform provider, built from source, laid out so that
+          # terraform.withPlugins (_: [ terraform-provider ]) finds it at my-compute-cloud/mcc.
+          # Terraform passes over 0.0.0 and pre-releases such as 0.0.0-dev unless asked for one
+          # by its exact number, so before the first release it is 0.0.1.
+          terraform-provider = pkgs.callPackage ./nix/terraform-provider.nix {
+            version = if release != null then release.version else "0.0.1";
+          };
         in
         rec {
-          inherit agent-source;
+          inherit agent-source terraform-provider;
           agent = if asset != null then agent-signed else agent-source;
           default = agent;
         }
@@ -75,6 +82,7 @@
 
       checks = forAllSystems (pkgs: {
         agent = self.packages.${pkgs.stdenv.hostPlatform.system}.agent-source;
+        terraform-provider = self.packages.${pkgs.stdenv.hostPlatform.system}.terraform-provider;
       });
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt-rfc-style);
