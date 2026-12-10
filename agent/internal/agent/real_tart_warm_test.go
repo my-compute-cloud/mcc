@@ -23,12 +23,18 @@ import (
 )
 
 // TestRealTartWarmVM boots a real warm VM and gives it a job's cache and Nix database, then
-// runs the macOS entry command in it with the runner swapped for checks of what the job finds.
-// It takes a few minutes and one of the host's two macOS VMs, so it only runs when asked:
+// runs the entry command in it with the runner swapped for checks of what the job finds.
+// It takes a few minutes and, for a macOS image, one of the host's two macOS VMs, so it only
+// runs when asked:
 //
-//	MCC_TART_IMAGE=<registry image> [MCC_TART_XCODE=/Applications/Xcode.app [MCC_TART_METAL_TOOLCHAIN=0]] \
+//	MCC_TART_IMAGE=<registry image> [MCC_TART_PLATFORM=linux] \
+//	  [MCC_TART_XCODE=/Applications/Xcode.app [MCC_TART_METAL_TOOLCHAIN=0]] \
 //	  MCC_TART_RUNNER=<runner directory> MCC_TART_DIR=<directory> \
 //	  go test -run RealTartWarmVM -v -timeout 30m ./internal/agent
+//
+// MCC_TART_PLATFORM=linux takes the image as a Linux one, such as
+// ghcr.io/my-compute-cloud/ubuntu-runner:24.04, and runs the Linux entry command; the runner
+// directory must then be a Linux runner.
 //
 // The image must be prepared already, with what the host's agent adds to it: MCC_TART_XCODE is
 // the policy's xcode, and MCC_TART_METAL_TOOLCHAIN=0 says its xcode_metal_toolchain is false.
@@ -49,6 +55,11 @@ func TestRealTartWarmVM(t *testing.T) {
 
 	old := image
 	image = protocol.ImageSpec{Name: "tahoe", Source: source, Platform: "darwin"}
+	entry, shares := githubRunnerScript, macSharesDir
+	if os.Getenv("MCC_TART_PLATFORM") == "linux" {
+		image = protocol.ImageSpec{Name: "ubuntu", Source: source, Platform: "linux"}
+		entry, shares = githubRunnerScriptLinux, executor.LinuxSharesDir
+	}
 	defer func() { image = old }()
 
 	ex := tart.New(log)
@@ -98,8 +109,8 @@ func TestRealTartWarmVM(t *testing.T) {
 	asked := time.Now()
 	cp.send(map[string]any{
 		"type":   "config",
-		"pools":  []protocol.PoolConfig{{Name: "mac", Label: "mcc-macos", Image: image.Name, WarmVms: 1}},
-		"images": []protocol.ImageSpec{image},
+		"pools":  []protocol.PoolConfig{{Name: "mac", Label: "mcc-macos", Image: image.Name}},
+		"images": []protocol.ImageSpec{warmOf(image, 1)},
 	})
 	deadline := time.After(10 * time.Minute)
 	for warm := false; !warm; {
@@ -155,8 +166,8 @@ if [ -n "` + hostPath + `" ]; then
   fi
 fi
 `
-	script := strings.Replace(githubRunnerScript, `./run.sh --jitconfig "$JIT" || rc=$?`, checks, 1)
-	if script == githubRunnerScript {
+	script := strings.Replace(entry, `./run.sh --jitconfig "$JIT" || rc=$?`, checks, 1)
+	if script == entry {
 		t.Fatal("the entry command no longer runs the runner where this test expects")
 	}
 	var out bytes.Buffer
@@ -169,7 +180,7 @@ fi
 		t.Fatalf("entry command: code %d, %v", code, err)
 	}
 	said := out.String()
-	for _, want := range []string{"runner-copied-while-warm=yes", "cache=from an earlier job", "nix-state=/Volumes/My Shared Files/mcc-slot/nix-state"} {
+	for _, want := range []string{"runner-copied-while-warm=yes", "cache=from an earlier job", "nix-state=" + shares + "/" + slotShare + "/" + slotNixState} {
 		if !strings.Contains(said, want) {
 			t.Errorf("guest did not say %q", want)
 		}

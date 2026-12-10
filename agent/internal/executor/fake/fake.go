@@ -42,8 +42,8 @@ type Fake struct {
 	// after each stage of Start.
 	Says []string
 	Pace time.Duration
-	// Late makes it an executor whose macOS guests see what the host puts in a share after
-	// boot (executor.LateShares), as Tart's do.
+	// Late makes it an executor whose guests see what the host puts in a share after boot
+	// (executor.LateShares), as Tart's do.
 	Late bool
 	// Version is what BaseVersion says of every image.
 	Version string
@@ -192,7 +192,7 @@ func (f *Fake) Running() int {
 func (f *Fake) LateShares(image protocol.ImageSpec) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.Late && image.Platform != "linux"
+	return f.Late
 }
 
 func (f *Fake) BaseVersion(context.Context, protocol.ImageSpec) string {

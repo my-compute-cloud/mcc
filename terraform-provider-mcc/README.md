@@ -8,7 +8,7 @@ Two things stay outside it:
 - **Hosts.** A host joins a cloud by enrolling its agent (`mcc enroll`). Terraform finds it
   with `data "mcc_host"` and puts it in pools; it does not make or revoke it.
 - **What a host allows.** That is its owner's policy, on the host (`policy.json`, or
-  `services.mcc.policy` in the nix-darwin module). A pool asks for warm VMs; each host keeps
+  `services.mcc.policy` in the nix-darwin module). An image asks for warm VMs; each host keeps
   no more than the `warm_vms` its policy allows.
 
 ## Example: two warm Ubuntu VMs on a Mac
@@ -26,6 +26,8 @@ resource "mcc_image" "ubuntu" {
   name     = "ubuntu-24.04"
   source   = "ghcr.io/cirruslabs/ubuntu:24.04"
   platform = "linux"
+  # Booted and waiting, shared by every pool of the image.
+  warm_vms = 2
 }
 
 data "mcc_host" "studio" {
@@ -36,7 +38,6 @@ resource "mcc_pool" "linux" {
   name     = "linux"
   label    = "mcc-ubuntu-latest" # runs-on: mcc-ubuntu-latest
   image_id = mcc_image.ubuntu.id
-  warm_vms = 2
 }
 
 resource "mcc_pool_host" "studio" {
@@ -46,7 +47,9 @@ resource "mcc_pool_host" "studio" {
 ```
 
 The host keeps both only if its policy allows two warm VMs: `warm_vms`, which is `max_vms`
-unless set, must be 2 or more, and the policy must take the image.
+unless set, must be 2 or more, and the policy must take the image. An image's `warm_vms` has
+no upper limit: the control plane divides it among the hosts of the image's pools, each keeping
+what its policy and slots allow, and at most two of a macOS image.
 
 A pool's label cannot be one of GitHub's own runners' (`ubuntu-latest`, `macos-15`, ...): a
 runner of ours with such a label would be handed jobs written for GitHub's machines.
@@ -67,11 +70,11 @@ both ([roles](https://mycompute.cloud/docs/clouds.html#roles)).
 
 | | |
 |---|---|
-| `mcc_image` | `name`, `source`, `platform` (`darwin` or `linux`; changing it makes a new image), `host_sources` (by host system) |
-| `mcc_pool` | `name`, `label` (changing it makes a new pool), `isolation` (`vm` or `host`; likewise), `image_id`, `warm_vms` (0 to 8), `spill_after_seconds` |
+| `mcc_image` | `name`, `source`, `platform` (`darwin` or `linux`; changing it makes a new image), `host_sources` (by host system), `warm_vms` (0 or more) |
+| `mcc_pool` | `name`, `label` (changing it makes a new pool), `isolation` (`vm` or `host`; likewise), `image_id`, `spill_after_seconds` |
 | `mcc_pool_host` | `pool_id`, `host_id`, `priority` (higher is preferred) |
 | `data "mcc_host"` | by `name`: `id`, `platform_os`, `platform_arch`, `connected`, `pools` |
-| `data "mcc_image"` | by `name`: `id`, `source`, `platform`, `host_sources` |
+| `data "mcc_image"` | by `name`: `id`, `source`, `platform`, `host_sources`, `warm_vms` |
 
 What each setting does is in [Pools](https://mycompute.cloud/docs/pools.html): [warm
 VMs](https://mycompute.cloud/docs/pools.html#warm) and [preferring a

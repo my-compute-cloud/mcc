@@ -593,11 +593,12 @@ func (t *Tart) NetworkIsolationAvailable() bool {
 // GuestPlatforms: Tart runs macOS and Linux guests on Apple Silicon.
 func (t *Tart) GuestPlatforms() []string { return []string{"darwin", "linux"} }
 
-// LateShares: a macOS guest sees at once what the host moves into or clones into a shared
-// directory after boot. That was checked on macOS 26 guests; Linux guests have not been, and
-// their shares are mounted by the agent, so they get theirs at boot as before.
+// LateShares: a guest sees at once what the host moves into or clones into a shared directory
+// after boot. That was checked on macOS 26 guests, and on Ubuntu 24.04 guests, whose shares
+// the agent mounts at boot (mountShares) with virtiofs: a file written, a clone and a moved-in
+// directory all appeared, even at a path the guest had looked for and not found before.
 func (t *Tart) LateShares(image protocol.ImageSpec) bool {
-	return image.Platform == "darwin" || image.Platform == ""
+	return true
 }
 
 // BaseVersion names the base a new VM of the image is cloned from, and how many times this

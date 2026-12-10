@@ -10,7 +10,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64default"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
@@ -18,13 +17,10 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
-// mcc_pool: a pool, the label a workflow names in runs-on, and how many VMs it keeps warm.
+// mcc_pool: a pool, the label a workflow names in runs-on, and the image its VMs boot from.
 
-// The API's limits (control-plane/src/scheduler/warm.ts and src/api/http.ts).
-const (
-	maxWarmVMs      = 8
-	maxSpillSeconds = 7 * 86400
-)
+// maxSpillSeconds is the API's limit (control-plane/src/api/http.ts).
+const maxSpillSeconds = 7 * 86400
 
 type poolResource struct{ c *client }
 
@@ -36,7 +32,6 @@ type poolModel struct {
 	Label             types.String `tfsdk:"label"`
 	Isolation         types.String `tfsdk:"isolation"`
 	ImageID           types.String `tfsdk:"image_id"`
-	WarmVMs           types.Int64  `tfsdk:"warm_vms"`
 	SpillAfterSeconds types.Int64  `tfsdk:"spill_after_seconds"`
 }
 
@@ -74,15 +69,6 @@ func (r *poolResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 				Optional:            true,
 				MarkdownDescription: "The id of the image the pool's VMs boot from. Required for a `vm` pool; a `host` pool has none.",
 			},
-			"warm_vms": schema.Int64Attribute{
-				Optional: true,
-				Computed: true,
-				Default:  int64default.StaticInt64(0),
-				MarkdownDescription: "How many VMs of the image the pool's hosts keep booted and waiting, in all, so that a job " +
-					"starts without waiting for a boot. 0 to 8. The control plane divides them among the pool's hosts, each " +
-					"keeping no more than the `warm_vms` its owner's policy allows.",
-				Validators: []validator.Int64{int64validator.Between(0, maxWarmVMs)},
-			},
 			"spill_after_seconds": schema.Int64Attribute{
 				Optional: true,
 				MarkdownDescription: "How long work waits for the pool's highest priority hosts before it may go to a lower " +
@@ -108,9 +94,6 @@ func (r *poolResource) ValidateConfig(ctx context.Context, req resource.Validate
 		if !m.ImageID.IsNull() {
 			resp.Diagnostics.AddAttributeError(path.Root("image_id"), "A host pool has no image", "Leave image_id out, or make the pool isolation = \"vm\".")
 		}
-		if !m.WarmVMs.IsNull() && !m.WarmVMs.IsUnknown() && m.WarmVMs.ValueInt64() > 0 {
-			resp.Diagnostics.AddAttributeError(path.Root("warm_vms"), "A host pool has no image to keep warm VMs of", "Leave warm_vms out of a host pool.")
-		}
 		return
 	}
 	if m.ImageID.IsNull() {
@@ -131,7 +114,6 @@ func (r *poolResource) read(ctx context.Context, id string, m *poolModel) (found
 	m.Name = types.StringValue(p.Name)
 	m.Label = types.StringValue(p.Label)
 	m.Isolation = types.StringValue(p.Isolation)
-	m.WarmVMs = types.Int64Value(p.WarmVMs)
 	if p.Image != nil {
 		m.ImageID = types.StringValue(p.Image.ID)
 	} else {
@@ -155,7 +137,6 @@ func (r *poolResource) Create(ctx context.Context, req resource.CreateRequest, r
 		"name":      plan.Name.ValueString(),
 		"label":     plan.Label.ValueString(),
 		"isolation": plan.Isolation.ValueString(),
-		"warm_vms":  plan.WarmVMs.ValueInt64(),
 	}
 	if !plan.ImageID.IsNull() {
 		body["image_id"] = plan.ImageID.ValueString()
@@ -225,12 +206,6 @@ func (r *poolResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	if !plan.ImageID.Equal(state.ImageID) && !plan.ImageID.IsNull() {
 		if err := r.c.do(ctx, http.MethodPut, p+"/image", map[string]any{"image_id": plan.ImageID.ValueString()}, nil); err != nil {
 			resp.Diagnostics.AddError("Changing the pool's image", err.Error())
-			return
-		}
-	}
-	if !plan.WarmVMs.Equal(state.WarmVMs) {
-		if err := r.c.do(ctx, http.MethodPut, p+"/warm", map[string]any{"warm_vms": plan.WarmVMs.ValueInt64()}, nil); err != nil {
-			resp.Diagnostics.AddError("Changing the pool's warm VMs", err.Error())
 			return
 		}
 	}

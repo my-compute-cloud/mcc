@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/mapvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
@@ -12,6 +13,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64default"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
@@ -19,7 +21,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
-// mcc_image: an image a pool's VMs boot from.
+// mcc_image: an image a pool's VMs boot from, and how many VMs of it are kept warm.
 
 type imageResource struct{ c *client }
 
@@ -31,6 +33,7 @@ type imageModel struct {
 	Source      types.String `tfsdk:"source"`
 	Platform    types.String `tfsdk:"platform"`
 	HostSources types.Map    `tfsdk:"host_sources"`
+	WarmVMs     types.Int64  `tfsdk:"warm_vms"`
 }
 
 var platforms = []string{"darwin", "linux"}
@@ -72,6 +75,16 @@ func (r *imageResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 					"such as a Linux guest's disk for a Mac host.",
 				Validators: []validator.Map{mapvalidator.KeysAre(stringvalidator.OneOf(platforms...))},
 			},
+			"warm_vms": schema.Int64Attribute{
+				Optional: true,
+				Computed: true,
+				Default:  int64default.StaticInt64(0),
+				MarkdownDescription: "How many VMs of the image are kept booted and waiting, in all, so that a job starts " +
+					"without waiting for a boot. Every pool of the image shares them. The control plane divides them among " +
+					"the hosts of its pools, each keeping no more than the `warm_vms` its owner's policy allows and its " +
+					"slots hold, and at most two of a macOS image. There is no other limit.",
+				Validators: []validator.Int64{int64validator.AtLeast(0)},
+			},
 		},
 	}
 }
@@ -96,6 +109,7 @@ func (m *imageModel) fromAPI(img imageJSON, diags *diag.Diagnostics) {
 	m.Name = types.StringValue(img.Name)
 	m.Source = types.StringValue(img.Source)
 	m.Platform = types.StringValue(img.Platform)
+	m.WarmVMs = types.Int64Value(img.WarmVMs)
 	if len(img.HostSources) == 0 && m.HostSources.IsNull() {
 		return
 	}
@@ -114,6 +128,7 @@ func (r *imageResource) Create(ctx context.Context, req resource.CreateRequest, 
 		"name":     plan.Name.ValueString(),
 		"source":   plan.Source.ValueString(),
 		"platform": plan.Platform.ValueString(),
+		"warm_vms": plan.WarmVMs.ValueInt64(),
 	}
 	if hs := hostSourcesOf(ctx, plan.HostSources, &resp.Diagnostics); len(hs) > 0 {
 		body["host_sources"] = hs
@@ -154,8 +169,8 @@ func (r *imageResource) Update(ctx context.Context, req resource.UpdateRequest, 
 		return
 	}
 	id := seg(state.ID.ValueString())
-	if !plan.Name.Equal(state.Name) || !plan.Source.Equal(state.Source) {
-		body := map[string]any{"name": plan.Name.ValueString(), "source": plan.Source.ValueString()}
+	if !plan.Name.Equal(state.Name) || !plan.Source.Equal(state.Source) || !plan.WarmVMs.Equal(state.WarmVMs) {
+		body := map[string]any{"name": plan.Name.ValueString(), "source": plan.Source.ValueString(), "warm_vms": plan.WarmVMs.ValueInt64()}
 		if err := r.c.do(ctx, http.MethodPatch, "/api/v1/images/"+id, body, nil); err != nil {
 			resp.Diagnostics.AddError("Changing the image", err.Error())
 			return
@@ -213,6 +228,7 @@ func (d *imageDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, 
 			"source":       dschema.StringAttribute{Computed: true},
 			"platform":     dschema.StringAttribute{Computed: true},
 			"host_sources": dschema.MapAttribute{ElementType: types.StringType, Computed: true},
+			"warm_vms":     dschema.Int64Attribute{Computed: true},
 		},
 	}
 }

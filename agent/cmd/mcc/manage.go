@@ -155,10 +155,12 @@ type imageView struct {
 	Source      string            `json:"source"`
 	Platform    string            `json:"platform"`
 	HostSources map[string]string `json:"host_sources"`
+	// WarmVMs is how many VMs of it the hosts of its pools keep booted and waiting, in all.
+	WarmVMs int `json:"warm_vms"`
 }
 
 func image(args []string) error {
-	const usage = "mcc image list | add NAME SOURCE [--platform darwin|linux] [--linux-host SOURCE] [--mac-host SOURCE] | set-source NAME SOURCE | rm NAME"
+	const usage = "mcc image list | add NAME SOURCE [--platform darwin|linux] [--linux-host SOURCE] [--mac-host SOURCE] [--warm N] | set-source NAME SOURCE | set-warm NAME N | rm NAME"
 	if len(args) == 0 {
 		return errors.New("usage: " + usage)
 	}
@@ -166,6 +168,7 @@ func image(args []string) error {
 	platform := fs.String("platform", "darwin", "what the image's guests run: darwin or linux")
 	linuxHost := fs.String("linux-host", "", "a different source for hosts that run Linux")
 	macHost := fs.String("mac-host", "", "a different source for hosts that are Macs")
+	warm := fs.Int("warm", 0, "how many VMs of it the hosts of its pools keep booted and waiting in all, so a job need not wait for a boot")
 	k, cancel, err := start(fs, args[1:])
 	if err != nil {
 		return err
@@ -181,11 +184,11 @@ func image(args []string) error {
 			fmt.Println("No images. Add one: mcc image add NAME SOURCE")
 			return nil
 		}
-		table("NAME\tGUEST\tSOURCE", func(w io.Writer) {
+		table("NAME\tGUEST\tWARM\tSOURCE", func(w io.Writer) {
 			for _, i := range images {
-				fmt.Fprintf(w, "%s\t%s\t%s\n", i.Name, i.Platform, i.Source)
+				fmt.Fprintf(w, "%s\t%s\t%d\t%s\n", i.Name, i.Platform, i.WarmVMs, i.Source)
 				for os, src := range i.HostSources {
-					fmt.Fprintf(w, "\t\t  on %s hosts: %s\n", os, src)
+					fmt.Fprintf(w, "\t\t\t  on %s hosts: %s\n", os, src)
 				}
 			}
 		})
@@ -205,6 +208,9 @@ func image(args []string) error {
 		if len(hs) > 0 {
 			body["host_sources"] = hs
 		}
+		if *warm != 0 {
+			body["warm_vms"] = *warm
+		}
 		if err := k.send(http.MethodPost, "/api/v1/images", body, nil); err != nil {
 			return err
 		}
@@ -222,6 +228,26 @@ func image(args []string) error {
 		if !k.json {
 			fmt.Printf("Image %s now comes from %s. Hosts that use it will fetch it.\n", k.args[0], k.args[1])
 		}
+		return nil
+	case "set-warm":
+		if err := k.need(2, "mcc image set-warm NAME N"); err != nil {
+			return err
+		}
+		n, err := strconv.Atoi(k.args[1])
+		if err != nil {
+			return fmt.Errorf("the number of warm VMs must be a whole number, not %q", k.args[1])
+		}
+		if err := k.send(http.MethodPatch, "/api/v1/images/"+seg(k.args[0]), map[string]int{"warm_vms": n}, nil); err != nil {
+			return err
+		}
+		if k.json {
+			return nil
+		}
+		if n == 0 {
+			fmt.Printf("Image %s keeps no VMs warm. Its hosts stop the ones waiting now.\n", k.args[0])
+			return nil
+		}
+		fmt.Printf("Image %s keeps %d VM%s booted and waiting for its pools, divided among their hosts as their owners allow, and at most two on a host for a macOS image.\n", k.args[0], n, yes(n == 1, "", "s"))
 		return nil
 	case "rm":
 		if err := k.need(1, "mcc image rm NAME"); err != nil {
@@ -249,7 +275,7 @@ type poolHostView struct {
 	// Priority is how much the pool prefers this host: its work goes to the highest priority
 	// among the hosts that would take it, and waits for those while they are full.
 	Priority int `json:"priority"`
-	// WarmVMs is this host's share of the pool's warm VMs.
+	// WarmVMs is this host's share of the warm VMs of the pool's image, which its pools share.
 	WarmVMs int `json:"warm_vms"`
 }
 
@@ -260,15 +286,15 @@ type poolView struct {
 	// Also lists what a workflow may add to runs-on to choose among the pool's hosts.
 	Also      []string `json:"also"`
 	Isolation string   `json:"isolation"`
-	// WarmVMs is how many VMs of its image its hosts keep booted and waiting, in all. The
-	// control plane divides them among the hosts.
-	WarmVMs int `json:"warm_vms"`
 	// SpillAfter is how long work waits for the pool's highest priority hosts before it may go
 	// lower, in seconds; nil for as long as it is queued.
 	SpillAfter *int `json:"spill_after_seconds"`
 	Image      *struct {
 		Name   string `json:"name"`
 		Source string `json:"source"`
+		// WarmVMs is how many VMs of the image the hosts of its pools keep booted and waiting,
+		// in all: every pool of the image shares them.
+		WarmVMs int `json:"warm_vms"`
 	} `json:"image"`
 	Flagged *string        `json:"flagged_reason"`
 	Hosts   []poolHostView `json:"hosts"`
@@ -284,14 +310,14 @@ func (p poolView) runs() string {
 	if p.Image != nil {
 		runs = "VMs from " + p.Image.Name
 	}
-	if p.WarmVMs > 0 {
-		runs += fmt.Sprintf(", %d warm in the pool", p.WarmVMs)
+	if p.Image != nil && p.Image.WarmVMs > 0 {
+		runs += fmt.Sprintf(", %d of it warm", p.Image.WarmVMs)
 	}
 	return runs
 }
 
 func pool(args []string) error {
-	const usage = "mcc pool list | show POOL | create NAME --label LABEL (--image IMAGE [--warm N] | --isolation host) | rename POOL NAME | set-image POOL IMAGE | set-warm POOL N | add-host POOL HOST | remove-host POOL HOST | set-priority POOL HOST N | set-spill POOL (SECONDS | never) | clear-flag POOL | rm POOL"
+	const usage = "mcc pool list | show POOL | create NAME --label LABEL (--image IMAGE | --isolation host) | rename POOL NAME | set-image POOL IMAGE | add-host POOL HOST | remove-host POOL HOST | set-priority POOL HOST N | set-spill POOL (SECONDS | never) | clear-flag POOL | rm POOL"
 	if len(args) == 0 {
 		return errors.New("usage: " + usage)
 	}
@@ -299,7 +325,6 @@ func pool(args []string) error {
 	label := fs.String("label", "", "what workflows say in runs-on to use this pool")
 	img := fs.String("image", "", "the image its VMs boot from")
 	isolation := fs.String("isolation", "vm", "vm, or host to run its work on the host itself with no VM")
-	warm := fs.Int("warm", 0, "how many VMs of its image its hosts keep booted and waiting in all, so a job need not wait for a boot")
 	k, cancel, err := start(fs, args[1:])
 	if err != nil {
 		return err
@@ -335,15 +360,11 @@ func pool(args []string) error {
 		return nil
 	case "create":
 		if len(k.args) != 1 || *label == "" || (*isolation != "host" && *img == "") {
-			return errors.New("usage: mcc pool create NAME --label LABEL (--image IMAGE [--warm N] | --isolation host)")
+			return errors.New("usage: mcc pool create NAME --label LABEL (--image IMAGE | --isolation host)")
 		}
 		body := map[string]any{"name": k.args[0], "label": *label, "isolation": *isolation}
 		if *isolation != "host" {
 			body["image_id"] = *img
-		}
-		// Sent only when asked for, so that the control plane says why a host pool cannot have it.
-		if *warm != 0 {
-			body["warm_vms"] = *warm
 		}
 		if err := k.send(http.MethodPost, "/api/v1/pools", body, nil); err != nil {
 			return err
@@ -366,20 +387,8 @@ func pool(args []string) error {
 		}
 		return done("Pool %s now uses image %s.", k.args[0], k.args[1])
 	case "set-warm":
-		if err := k.need(2, "mcc pool set-warm POOL N"); err != nil {
-			return err
-		}
-		n, err := strconv.Atoi(k.args[1])
-		if err != nil {
-			return fmt.Errorf("the number of warm VMs must be a whole number, not %q", k.args[1])
-		}
-		if err := k.send(http.MethodPut, "/api/v1/pools/"+seg(k.args[0])+"/warm", map[string]int{"warm_vms": n}, nil); err != nil {
-			return err
-		}
-		if n == 0 {
-			return done("Pool %s keeps no VMs warm. Its hosts stop the ones waiting now.", k.args[0])
-		}
-		return done("Pool %s keeps %d VM%s of its image booted and waiting, divided among its hosts as their owners allow.", k.args[0], n, yes(n == 1, "", "s"))
+		// Warm VMs were a pool's once; they are its image's now, which every pool of it shares.
+		return errors.New("warm VMs belong to the image now, shared by every pool of it: mcc image set-warm IMAGE N")
 	case "add-host", "remove-host":
 		if err := k.need(2, "mcc pool "+args[0]+" POOL HOST"); err != nil {
 			return err
@@ -616,10 +625,13 @@ func host(args []string) error {
 				warm = fmt.Sprintf("up to %d; waiting now: %s", h.WarmVMs, or(strings.Join(h.ImagesWarm, ", "), "none"))
 			}
 			fmt.Printf("  Warm VMs      %s\n", warm)
+			// Its share of each image's, which every pool of the image lists.
+			told := map[string]bool{}
 			for _, p := range st.Pools {
 				for _, ph := range p.Hosts {
-					if ph.ID == h.ID && ph.WarmVMs > 0 {
-						fmt.Printf("    %d for pool %s\n", ph.WarmVMs, p.Name)
+					if ph.ID == h.ID && ph.WarmVMs > 0 && p.Image != nil && !told[p.Image.Name] {
+						told[p.Image.Name] = true
+						fmt.Printf("    %d of %s\n", ph.WarmVMs, p.Image.Name)
 					}
 				}
 			}

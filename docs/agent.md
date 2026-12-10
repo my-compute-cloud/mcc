@@ -327,7 +327,7 @@ ignored the report would only be refused.
 | `cache_scope` | `runner` | Who shares a cache: `runner` or `host` |
 | `cache_max_gb` | no limit | Above this, the least recently used caches are deleted |
 | `share_nix_store` | `false` | Share this host's Nix store with each job's VM, read-only; see [Nix](#nix) |
-| `warm_vms` | `max_vms` | The most VMs this host keeps booted and waiting for its pools; 0 for none. See [Warm VMs](#warm-vms). Mac hosts only. |
+| `warm_vms` | `max_vms` | The most VMs this host keeps booted and waiting for its pools, over all images, of which at most two of a macOS image; 0 for none. See [Warm VMs](#warm-vms). Mac hosts only. |
 | `host_tasks` | off | Lets work run on the host itself, without a VM; see [below](#jobs-on-the-host-itself) |
 | `tasks` | none | Commands the control plane may ask this host to run, by name; see [below](#tasks) |
 | `allowed_workloads` | `["github-runner"]` | The kinds of work this host takes besides its declared tasks. Add `"script"` to let callers run their own shell scripts in its VMs; see [below](#scripts-in-vms). An empty list, `[]`, takes [declared tasks only](#a-host-that-takes-tasks-only) |
@@ -679,10 +679,11 @@ entry command leaves the settings there, and a step can add them after installin
 ## Warm VMs
 
 Booting a VM takes about fifteen seconds of each job's time, and copying the runner into it
-about five more. A pool can have VMs booted and waiting instead: `mcc pool set-warm POOL N`
-(see [operations.md](operations.md)) asks for N in the pool as a whole, and the control plane
-shares them out among the pool's hosts, at most as many on each as its owner's `warm_vms`
-allows. A pool of two hosts asking for one, where one host allows one and the other
+about five more. An image can have VMs booted and waiting instead: `mcc image set-warm IMAGE N`
+(see [operations.md](operations.md)) asks for N of it in all, and the control plane shares them
+out among the hosts of the pools that use it, at most as many on each as its owner's `warm_vms`
+allows, and at most two of a macOS image, Apple's limit. Every pool of the image shares them.
+An image whose one pool has two hosts asking for one, where one host allows one and the other
 `"warm_vms": 0`, keeps one on the first. A job given to a host with one starts in it at once,
 and the control plane gives jobs to hosts with a warm VM of their image first.
 
@@ -702,8 +703,9 @@ found no warm VM gets the same slot, filled as soon as it has booted.
   `"warm_vms": 0`. A host enrolled in several clouds keeps no more than `warm_vms` for all of
   them together. One booted from an image that has since been refreshed, or with a runner
   that has since been replaced, is stopped and booted again.
-- **Mac hosts only, and macOS guests only.** A Linux guest is given its shares when it boots, as
-  before: that its guests see a slot filled later has not been checked.
+- **Mac hosts only, with macOS or Linux guests.** A Linux guest's shares are mounted when it
+  boots, the slot among them, and it sees what is put in the slot later as a macOS guest does.
+  Its warm VMs are not bound by Apple's two, only by `max_vms`, `warm_vms` and the host's slots.
 - Slots are kept in `cache_dir/slots`, beside the caches they are given clones of: a clone
   cannot leave its volume. Without `cache_dir`, in the agent's state directory.
 

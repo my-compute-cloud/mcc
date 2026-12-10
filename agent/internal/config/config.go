@@ -140,9 +140,10 @@ type Policy struct {
 	// Every job on the host can then read everything in the store.
 	ShareNixStore bool `json:"share_nix_store"`
 	// WarmVMs is the most VMs the host keeps booted and waiting for its pools, so that a job
-	// starts without waiting for a boot: 0 for none. A pool's warm VMs are shared out among
-	// its hosts, and this is the most this host is given. A waiting VM holds one of max_vms and
-	// the memory it was given. Unset means as many as max_vms.
+	// starts without waiting for a boot: 0 for none. An image's warm VMs are shared out among
+	// the hosts of its pools, and this is the most this host is given over all images, of which
+	// at most two of a macOS image. A waiting VM holds one of max_vms and the memory it was
+	// given. Unset means as many as max_vms.
 	WarmVMs *int `json:"warm_vms"`
 	// HostTasks lets work run on this host itself, without a virtual machine. Off unless the
 	// owner turns it on: such work is not isolated from the host.

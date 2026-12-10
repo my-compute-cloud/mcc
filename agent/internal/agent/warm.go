@@ -178,7 +178,7 @@ func (w *warmPool) boot(ctx context.Context, vm *warmVM) {
 	vm.h = h
 	if err == nil && vm.spec.runner != "" {
 		var out lastLines
-		code, xerr := w.a.o.Executor.Exec(ctx, h, executor.Command{Script: warmUpScript, Output: lineWriter{&out}})
+		code, xerr := w.a.o.Executor.Exec(ctx, h, executor.Command{Script: warmUpScriptFor(vm.spec.image), Output: lineWriter{&out}})
 		if xerr == nil && code != 0 {
 			xerr = fmt.Errorf("copying the runner into the VM exited with code %d: %s", code, out.String())
 		}

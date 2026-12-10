@@ -136,6 +136,7 @@ type imageJSON struct {
 	Source      string            `json:"source"`
 	Platform    string            `json:"platform"`
 	HostSources map[string]string `json:"host_sources"`
+	WarmVMs     int64             `json:"warm_vms"`
 }
 
 // poolJSON is GET /api/v1/pools/:id: the pool as status shows it.
@@ -144,7 +145,6 @@ type poolJSON struct {
 	Name              string `json:"name"`
 	Label             string `json:"label"`
 	Isolation         string `json:"isolation"`
-	WarmVMs           int64  `json:"warm_vms"`
 	SpillAfterSeconds *int64 `json:"spill_after_seconds"`
 	Image             *struct {
 		ID string `json:"id"`

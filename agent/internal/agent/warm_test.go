@@ -51,16 +51,22 @@ func startWarmHost(t *testing.T, policy config.Policy) warmHost {
 	return warmHost{a: a, cp: cp, f: f, cacheRoot: filepath.Join(root, "cache")}
 }
 
-// askWarm is the control plane asking each host of the pool for n warm VMs of image, beside a
-// pool of otherImage that asks for none.
+// warmOf is img with this host's share of its warm VMs set to n.
+func warmOf(img protocol.ImageSpec, n int) protocol.ImageSpec {
+	img.WarmVms = n
+	return img
+}
+
+// askWarm is the control plane asking this host for n warm VMs of image, beside a pool of
+// otherImage, whose image asks for none.
 func (w warmHost) askWarm(n int) {
 	w.cp.send(map[string]any{
 		"type": "config",
 		"pools": []protocol.PoolConfig{
-			{Name: "mac", Label: "mcc-macos", Image: image.Name, WarmVms: n},
+			{Name: "mac", Label: "mcc-macos", Image: image.Name},
 			{Name: "other", Label: "mcc-tahoe", Image: otherImage.Name},
 		},
-		"images": []protocol.ImageSpec{image, otherImage},
+		"images": []protocol.ImageSpec{warmOf(image, n), otherImage},
 	})
 }
 
@@ -188,15 +194,16 @@ func TestAJobWithNoWarmVMOfItsImageStopsOneToMakeRoom(t *testing.T) {
 	waitFor(t, "the warm VMs back", func() bool { return w.f.Running() == 2 })
 }
 
-// VMs booted without a slot (Linux guests, and scripts) also make room among warm VMs, which
-// hold no slot of their own: max_vms counts both, and Apple's limit counts every macOS guest.
-func TestAVMWithoutASlotStopsAWarmVMToMakeRoom(t *testing.T) {
+// VMs that no warm VM would do for (a job of an image that keeps none warm, and scripts, which
+// are booted without a slot) also make room among warm VMs: max_vms counts both, and Apple's
+// limit counts every macOS guest.
+func TestAVMNoWarmVMWouldDoForStopsAWarmVMToMakeRoom(t *testing.T) {
 	linux := protocol.ImageSpec{Name: "ubuntu", Source: "ghcr.io/x:ubuntu", Platform: "linux"}
 	for _, c := range []struct {
 		name string
 		msg  map[string]any
 	}{
-		{"a Linux job, within max_vms", func() map[string]any {
+		{"a job of a Linux image with none warm, within max_vms", func() map[string]any {
 			m := startMsg("b1")
 			m["image"] = linux
 			return m
@@ -212,11 +219,11 @@ func TestAVMWithoutASlotStopsAWarmVMToMakeRoom(t *testing.T) {
 			w.cp.send(map[string]any{
 				"type": "config",
 				"pools": []protocol.PoolConfig{
-					{Name: "mac", Label: "mcc-macos", Image: image.Name, WarmVms: 2},
+					{Name: "mac", Label: "mcc-macos", Image: image.Name},
 					{Name: "other", Label: "mcc-tahoe", Image: otherImage.Name},
 					{Name: "ubuntu", Label: "mcc-ubuntu-latest", Image: linux.Name},
 				},
-				"images": []protocol.ImageSpec{image, otherImage, linux},
+				"images": []protocol.ImageSpec{warmOf(image, 2), otherImage, linux},
 			})
 			waitFor(t, "two warm VMs", func() bool { return len(warmIDs(w.f)) == 2 && w.f.Running() == 2 })
 
@@ -233,6 +240,53 @@ func TestAVMWithoutASlotStopsAWarmVMToMakeRoom(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A Linux image keeps warm VMs as a macOS one does: its guests mount their shares at boot and
+// see the slot filled later. Its VMs are not bound by Apple's two, only by max_vms.
+func TestALinuxImageKeepsWarmVMsAndAJobTakesOne(t *testing.T) {
+	policy := config.DefaultPolicy()
+	policy.MaxVMs = 3
+	w := startWarmHost(t, policy)
+	linux := protocol.ImageSpec{Name: "ubuntu", Source: "ghcr.io/x:ubuntu", Platform: "linux"}
+	w.cp.send(map[string]any{
+		"type":   "config",
+		"pools":  []protocol.PoolConfig{{Name: "ubuntu", Label: "mcc-ubuntu-latest", Image: linux.Name}},
+		"images": []protocol.ImageSpec{warmOf(linux, 3)},
+	})
+	waitFor(t, "three warm Linux VMs", func() bool { return len(warmIDs(w.f)) == 3 && w.f.Running() == 3 })
+	ids := warmIDs(w.f)
+	for _, id := range ids {
+		_, _, opts := w.f.Given(id)
+		if !opts.SharedDirs[slotShare].Writable {
+			t.Fatalf("a warm Linux VM's shares: %+v", opts.SharedDirs)
+		}
+		// The runner is copied in the Linux way while the VM waits.
+		if cmds := w.f.Commands(id); len(cmds) != 1 || cmds[0] != warmUpScriptLinux {
+			t.Fatalf("commands run in a warm Linux VM: %q", cmds)
+		}
+	}
+
+	m := startMsg("a1")
+	m["image"] = linux
+	w.cp.send(m)
+	w.cp.next(status("a1", "finished"))
+	if started, _ := w.f.Snapshot(); slices.Contains(started, "a1") {
+		t.Fatal("the Linux job had a VM booted for it although three were warm")
+	}
+	var took string
+	for _, id := range ids {
+		if cmds := w.f.Commands(id); len(cmds) == 2 {
+			took = id
+			if cmds[1] != githubRunnerScriptLinux {
+				t.Fatalf("the job ran %q in the warm VM, not the Linux entry script", cmds[1])
+			}
+		}
+	}
+	if took == "" {
+		t.Fatal("no warm VM ran the job")
+	}
+	waitFor(t, "another warm Linux VM", func() bool { return len(warmIDs(w.f)) == 4 })
 }
 
 func TestAWarmVMOfAnOlderImageIsNotGivenAJob(t *testing.T) {

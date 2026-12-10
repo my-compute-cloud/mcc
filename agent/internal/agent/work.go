@@ -109,6 +109,12 @@ const copyRunner = `    rm -rf "$RUNNER.mcc"
     cp -RX "$SHARED" "$RUNNER.mcc"
 `
 
+// copyRunnerLinux is copyRunner in a Linux guest, whose share gives extended attributes as
+// they are, and whose cp has no -X.
+const copyRunnerLinux = `    rm -rf "$RUNNER.mcc"
+    cp -R "$SHARED" "$RUNNER.mcc"
+`
+
 // warmUpScript readies a macOS VM booted before its job: the runner is copied in now, which
 // otherwise takes seconds of the job's time.
 const warmUpScript = `set -euo pipefail
@@ -118,6 +124,23 @@ RUNNER="$HOME/actions-runner"
 ` + copyRunner + `  touch "$RUNNER.mcc/` + runnerCopied + `"
 fi
 `
+
+// warmUpScriptLinux is the same for a Linux VM, whose shares the executor mounted at boot.
+const warmUpScriptLinux = `set -euo pipefail
+SHARED="` + executor.LinuxSharesDir + `/` + runnerShare + `"
+RUNNER="$HOME/actions-runner"
+` + sameRunner + `if [ -x "$SHARED/run.sh" ] && ! mcc_same_runner "$SHARED" "$RUNNER"; then
+` + copyRunnerLinux + `  touch "$RUNNER.mcc/` + runnerCopied + `"
+fi
+`
+
+// warmUpScriptFor is the warm-up script for an image's guest platform.
+func warmUpScriptFor(image protocol.ImageSpec) string {
+	if guestPlatform(image) == "linux" {
+		return warmUpScriptLinux
+	}
+	return warmUpScript
+}
 
 // githubRunnerScript is the fixed entry command for the github-runner workload. The JIT
 // configuration arrives on stdin so it never appears in a process list on the host.
@@ -170,19 +193,29 @@ exit $rc
 const githubRunnerScriptLinux = `set -euo pipefail
 IFS= read -r JIT
 SHARES="` + executor.LinuxSharesDir + `"
+SHARES_URL="$SHARES"
+SHARED="$SHARES/` + runnerShare + `"
 RUNNER="$HOME/actions-runner"
-` + sameRunner + `if [ -x "$SHARES/` + runnerShare + `/run.sh" ] && ! mcc_same_runner "$SHARES/` + runnerShare + `" "$RUNNER"; then
-  rm -rf "$RUNNER.mcc"
-  cp -R "$SHARES/` + runnerShare + `" "$RUNNER.mcc"
+` + sameRunner + `if [ -x "$SHARED/run.sh" ] && ! mcc_same_runner "$SHARED" "$RUNNER"; then
+  # A VM booted before its job has had the runner copied in already (warmUpScriptLinux).
+  if [ ! -e "$RUNNER.mcc/` + runnerCopied + `" ]; then
+` + copyRunnerLinux + `  fi
   RUNNER="$RUNNER.mcc"
 fi
-if [ -d "$SHARES/` + cacheShare + `" ]; then
-  ln -sfn "$SHARES/` + cacheShare + `" "$HOME/.mcc-cache"
-  export MCC_CACHE_DIR="$HOME/.mcc-cache"
-fi
-SHARES_URL="$SHARES"
+# A VM booted before its job arrived finds the cache, and the copy of the host's Nix database,
+# in its slot (warm.go); any other VM has a share of each.
+CACHE="$SHARES/` + cacheShare + `"
 NIX_STATE="$SHARES/` + nixStateShare + `"
 NIX_STATE_URL="$SHARES_URL/` + nixStateShare + `"
+if [ -d "$SHARES/` + slotShare + `" ]; then
+  CACHE="$SHARES/` + slotShare + `/` + slotCache + `"
+  NIX_STATE="$SHARES/` + slotShare + `/` + slotNixState + `"
+  NIX_STATE_URL="$SHARES_URL/` + slotShare + `/` + slotNixState + `"
+fi
+if [ -d "$CACHE" ]; then
+  ln -sfn "$CACHE" "$HOME/.mcc-cache"
+  export MCC_CACHE_DIR="$HOME/.mcc-cache"
+fi
 echo "` + stageMarker + stageNixSetup + `"
 ` + nixSetup + `if [ -r /etc/mcc/job-env ]; then
   . /etc/mcc/job-env

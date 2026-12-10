@@ -186,7 +186,7 @@ type cloud struct {
 	assignments map[string]*assignment
 	images      map[string]protocol.ImageSpec // by name, as configured by the control plane
 	pooled      map[string]bool               // image name -> a pool of this host is set to it
-	warm        map[string]int                // image name -> warm VMs its pools ask for
+	warm        map[string]int                // image name -> this host's share of its warm VMs
 	ready       map[string]bool               // image name -> prepared
 	conn        *websocket.Conn
 	connCtx     context.Context
@@ -825,15 +825,18 @@ func (c *cloud) sendCapacity() {
 func (c *cloud) applyConfig(ctx context.Context, pools []protocol.PoolConfig, images []protocol.ImageSpec) {
 	c.mu.Lock()
 	c.images = map[string]protocol.ImageSpec{}
+	c.warm = map[string]int{}
 	for _, img := range images {
 		c.images[img.Name] = img
+		// This host's share of the image's warm VMs, which every pool of the image shares.
+		if img.WarmVms > 0 {
+			c.warm[img.Name] = img.WarmVms
+		}
 	}
 	c.pooled = map[string]bool{}
-	c.warm = map[string]int{}
 	for _, p := range pools {
 		if p.Image != "" {
 			c.pooled[p.Image] = true
-			c.warm[p.Image] += max(0, p.WarmVms)
 		}
 	}
 	for name := range c.ready {

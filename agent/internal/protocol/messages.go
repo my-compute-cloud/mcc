@@ -59,6 +59,8 @@ type ImageSpec struct {
 	Source string `json:"source"`
 	// Guest OS: darwin or linux
 	Platform string `json:"platform"`
+	// How many VMs of this image this host is to keep booted and waiting, tied to no repository or pool until a job is given one: its share of the image's warm VMs, which the control plane divides among the hosts of the image's pools. Absent or 0 for none; a host keeps no more than its free slots and its owner's warm_vms allow
+	WarmVms int `json:"warm_vms,omitempty"`
 }
 
 // Isolation: Where work runs: in a virtual machine made for it, or directly on the host. Absent means vm.
@@ -75,8 +77,6 @@ type PoolConfig struct {
 	// ImageSpec.name. Absent for a pool whose work runs on the host itself
 	Image     string    `json:"image,omitempty"`
 	Isolation Isolation `json:"isolation,omitempty"`
-	// How many VMs of the pool's image this host is to keep booted and waiting, tied to no repository until a job is given one: its share of the pool's warm VMs, which the control plane divides among the pool's hosts. Absent or 0 for none; a host keeps no more than its free slots and its owner's warm_vms allow
-	WarmVms int `json:"warm_vms,omitempty"`
 }
 
 // HostPolicy: The policy a host is running under, as its owner set it: what the host accepts and how it runs it. The host enforces it whatever the control plane does; the control plane is told so that it does not send what would be refused, and so that the account can see it. Paths on the host and the commands of its tasks are not part of it.
@@ -111,7 +111,7 @@ type HostPolicy struct {
 	HostTasks bool `json:"host_tasks,omitempty"`
 	// How long running work may hold back a newer agent; 0 means as long as it takes
 	UpgradeWaitMinutes int `json:"upgrade_wait_minutes,omitempty"`
-	// The most VMs the host keeps booted and waiting for its pools, whatever they ask; 0 when its owner allows none or the host cannot keep any
+	// The most VMs the host keeps booted and waiting for its images, whatever they ask; 0 when its owner allows none or the host cannot keep any
 	WarmVms int `json:"warm_vms"`
 }
 
