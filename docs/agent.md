@@ -699,7 +699,11 @@ bin/node`, which moves to `node.mcc` beside it). The runner gives each JavaScrip
 cache service's address in `ACTIONS_RESULTS_URL`, just before it starts Node and over anything
 the job's environment says, which is why it is Node that is wrapped. The wrapper gives the
 action the server's address instead, and records GitHub's. Actions that pass the address on,
-as sccache's does, pass on the server's.
+as sccache's does, pass on the server's. Everything else reaches Node as the runner gave it,
+inputs with hyphens in their names (`INPUT_PYTHON-VERSION`) among them: the wrapper runs in
+`bash -p`, as dash, Ubuntu's `/bin/sh`, drops such variables, and `-p` keeps a job's
+`BASH_ENV` from running in it. The wrapper of Alpine's Node, which runs in Alpine containers
+where there is no bash, runs in their `/bin/sh`, BusyBox's, which keeps them.
 
 The server:
 

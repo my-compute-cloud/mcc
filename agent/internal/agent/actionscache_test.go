@@ -70,7 +70,13 @@ echo "$MCC_ACTIONS_CACHE_PID"`)
 // added, and returns what it printed.
 func (j *cacheJob) node(script string, env ...string) string {
 	j.t.Helper()
-	cmd := exec.Command(filepath.Join(j.runner, "externals", "node24", "bin", "node"), "-e", script)
+	return j.run(exec.Command(filepath.Join(j.runner, "externals", "node24", "bin", "node"), "-e", script), env...)
+}
+
+// run runs cmd with the test's environment, less its ACTIONS_ variables, and env, and
+// returns what it printed.
+func (j *cacheJob) run(cmd *exec.Cmd, env ...string) string {
+	j.t.Helper()
 	for _, e := range os.Environ() {
 		if !strings.HasPrefix(e, "ACTIONS_") {
 			cmd.Env = append(cmd.Env, e)
@@ -275,6 +281,37 @@ func TestNodeIsLeftAloneWhereTheCacheCannotServe(t *testing.T) {
 	}
 	if got := j.node(print, "ACTIONS_CACHE_SERVICE_V2=True", "ACTIONS_RESULTS_URL=https://results.example/"); got != "https://results.example/" {
 		t.Errorf("without the server: %q", got)
+	}
+}
+
+// An action's inputs come to it in INPUT_<NAME>, and a name may have a hyphen
+// (INPUT_PYTHON-VERSION), which no shell variable can. The wrapper hands Node them all the
+// same, on Ubuntu too, where /bin/sh is dash, which drops them.
+func TestNodeGetsEveryVariableTheRunnerGives(t *testing.T) {
+	dash, err := exec.LookPath("dash")
+	if err != nil {
+		t.Skip("no dash")
+	}
+	j := startCacheJob(t, t.TempDir())
+	wrapper := filepath.Join(j.runner, "externals", "node24", "bin", "node")
+	b, err := os.ReadFile(wrapper)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line, _, _ := strings.Cut(string(b), "\n")
+	// The wrapper run as the kernel would run it on Ubuntu, whose /bin/sh is dash.
+	argv := strings.Fields(strings.TrimPrefix(line, "#!"))
+	if len(argv) == 0 {
+		t.Fatalf("no interpreter: %q", line)
+	}
+	if argv[0] == "/bin/sh" {
+		argv[0] = dash
+	}
+	argv = append(argv, wrapper, "-e", `console.log(process.env["INPUT_FOO-BAR"], process.env.ACTIONS_RESULTS_URL)`)
+	got := j.run(exec.Command(argv[0], argv[1:]...), "INPUT_FOO-BAR=kept",
+		"ACTIONS_CACHE_SERVICE_V2=True", "ACTIONS_RESULTS_URL=https://results.example/")
+	if want := "kept " + j.url; got != want {
+		t.Errorf("Node saw %q, want %q", got, want)
 	}
 }
 

@@ -34,7 +34,7 @@ var actionsCache = `mcc_actions_cache() {
     return 0
   fi
   [ -n "${MCC_CACHE_DIR:-}" ] || return 0
-  local runner="$2" state="$3" store="$MCC_CACHE_DIR/actions-cache" n d node="" i
+  local runner="$2" state="$3" store="$MCC_CACHE_DIR/actions-cache" n d sh node="" i
   mkdir -p "$state" "$store" 2>/dev/null || return 0
   rm -f "$state/url" "$state/upstream"
   cat > "$state/server.js" <<'MCC_ACTIONS_CACHE_JS' || return 0
@@ -42,8 +42,16 @@ var actionsCache = `mcc_actions_cache() {
   for n in "$runner"/externals/node*/bin/node; do
     [ -f "$n" ] || continue
     d=${n%/node}
+    # The wrapper must hand Node the environment exactly as the runner gave it. Actions read
+    # their inputs from INPUT_<NAME>, and an input's name may have a hyphen (python-version),
+    # which no shell variable can: dash, Ubuntu's sh, drops such variables, so bash runs it,
+    # with -p so that it neither runs a job's BASH_ENV nor reads functions from the
+    # environment, and passes all of it on as it came. Alpine's Node runs in Alpine
+    # containers, which have no bash; their sh, BusyBox's, passes such variables on.
+    sh="/bin/bash -p"
+    case "$d" in *_alpine*) sh=/bin/sh ;; esac
     cat > "$n.tmp" <<WRAPPER || continue
-#!/bin/sh
+#!$sh
 # Written by My Compute Cloud's agent: gives a JavaScript action the job's local Actions cache
 # in the place of GitHub's, and records GitHub's for it to pass on what it does not serve.
 s='$state'
