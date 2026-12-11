@@ -15,6 +15,12 @@ package agent
 //     of an alternate store, as core.alternateRefsCommand lists them; the server then leaves out
 //     what those commits hold. The command is set through GIT_CONFIG_COUNT, so that it goes
 //     wherever the alternate store goes. It lists the commits mcc_git_keep recorded (seeds).
+//   - init.templateDir, set the same way, names a template that git copies into every
+//     repository it makes (git init, git clone), with objects/info/alternates naming the store.
+//     What reads a repository without git's environment variables then finds the borrowed
+//     objects too: libgit2 reads only that file, and Nix (a flake's git+file inputs) and cargo
+//     read repositories with libgit2. The template starts as a copy of the one git would
+//     otherwise use, made writable: git copies its modes, and Nix's is read-only.
 //
 // A server takes a have to mean the whole history of that commit. A commit kept from a shallow
 // checkout, actions/checkout's default, has none of its history in the store, and offered to a
@@ -36,6 +42,7 @@ package agent
 const gitStore = `mcc_git_store() {
   [ -n "${MCC_CACHE_DIR:-}" ] && command -v git >/dev/null 2>&1 || return 0
   local store="$MCC_CACHE_DIR/git/objects.git" refs="$1/.mcc-alternate-refs" n
+  local template="$1/.mcc-git-template" from
   if [ ! -d "$store/objects/pack" ]; then
     mkdir -p "$MCC_CACHE_DIR/git" 2>/dev/null || return 0
     git init -q --bare "$store" >/dev/null 2>&1 || true
@@ -86,7 +93,18 @@ SEEDS
   export GIT_ALTERNATE_OBJECT_DIRECTORIES="$store/objects${GIT_ALTERNATE_OBJECT_DIRECTORIES:+:$GIT_ALTERNATE_OBJECT_DIRECTORIES}"
   n=${GIT_CONFIG_COUNT:-0}
   export "GIT_CONFIG_KEY_$n=core.alternateRefsCommand" "GIT_CONFIG_VALUE_$n='$refs'"
-  export GIT_CONFIG_COUNT=$((n + 1))
+  n=$((n + 1))
+  from=$(git config --path --get init.templateDir 2>/dev/null) ||
+    from="$(git --exec-path 2>/dev/null)/../../share/git-core/templates"
+  if rm -rf "$template" && mkdir -p "$template" &&
+    { [ ! -d "$from" ] || cp -R "$from/." "$template/" 2>/dev/null || true; } &&
+    chmod -R u+w "$template" &&
+    mkdir -p "$template/objects/info" &&
+    echo "$store/objects" >> "$template/objects/info/alternates"; then
+    export "GIT_CONFIG_KEY_$n=init.templateDir" "GIT_CONFIG_VALUE_$n=$template"
+    n=$((n + 1))
+  fi
+  export GIT_CONFIG_COUNT=$n
 }
 mcc_git_keep() {
   [ -n "${MCC_GIT_STORE:-}" ] && [ -d "$1" ] || return 0

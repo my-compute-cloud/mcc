@@ -27,6 +27,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -49,6 +50,9 @@ type Tart struct {
 	Dir string
 	// BootTimeout bounds waiting for the guest agent after boot.
 	BootTimeout time.Duration
+	// ExecCheckEvery is how often Exec asks the guest whether the command it runs is still
+	// there (see Exec). 0 means a minute.
+	ExecCheckEvery time.Duration
 	// Xcode is the host's Xcode.app to copy into every macOS base, or "" for none.
 	Xcode string
 	// MetalToolchain also installs Apple's Metal Toolchain wherever Xcode is added.
@@ -472,14 +476,45 @@ func (t *Tart) Start(ctx context.Context, assignmentID string, image protocol.Im
 		_ = t.Stop(context.Background(), h)
 		return h, err
 	}
-	if image.Platform == "linux" && len(names) > 0 {
+	if image.Platform == "linux" {
 		opts.BeginStage("mount")
-		if err := t.mountShares(ctx, h); err != nil {
+		if err := t.linuxGuestSetup(ctx, h, len(names) > 0); err != nil {
 			_ = t.Stop(context.Background(), h)
 			return h, err
 		}
 	}
 	return h, nil
+}
+
+// noAutoUpgradesScript stops a Linux guest upgrading itself while it works. Ubuntu's
+// unattended-upgrades runs a few minutes after boot, since the image's last run is long past,
+// and an upgrade of systemd restarts nearly every service: tart-guest-agent among them, whose
+// restart kills every command it started (KillMode=control-group), a job's runner included.
+// A guest is thrown away after its work, so its upgrades are the image's to have, not the
+// guest's. Nothing here fails a guest that has none of these.
+const noAutoUpgradesScript = `units="apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service unattended-upgrades.service"
+if command -v systemctl >/dev/null 2>&1; then
+  sudo systemctl stop $units >/dev/null 2>&1 || true
+  sudo systemctl mask $units >/dev/null 2>&1 || true
+fi
+`
+
+// linuxGuestSetup readies a Linux guest for work: no upgrades of its own while it works, and,
+// when the host shares directories with it, those mounted.
+func (t *Tart) linuxGuestSetup(ctx context.Context, h executor.Handle, shares bool) error {
+	script := noAutoUpgradesScript
+	if shares {
+		script += mountSharesScript
+	}
+	var out bytes.Buffer
+	code, err := t.Exec(ctx, h, executor.Command{Script: script, Output: &out})
+	if err != nil {
+		return err
+	}
+	if code != 0 {
+		return fmt.Errorf("mounting the host's shared directories in the VM failed: %s", executor.LastLines(out.String(), 3))
+	}
+	return nil
 }
 
 // mountSharesScript mounts what the host shares in a Linux guest, which does not do so by
@@ -492,25 +527,37 @@ sudo mkdir -p "$D"
 sudo mount -t virtiofs com.apple.virtio-fs.automount "$D"
 `
 
-func (t *Tart) mountShares(ctx context.Context, h executor.Handle) error {
-	var out bytes.Buffer
-	code, err := t.Exec(ctx, h, executor.Command{Script: mountSharesScript, Output: &out})
-	if err != nil {
-		return err
-	}
-	if code != 0 {
-		return fmt.Errorf("mounting the host's shared directories in the VM failed: %s", executor.LastLines(out.String(), 3))
-	}
-	return nil
-}
+// ErrSessionLost is what Exec returns when the command it ran is gone from the guest but
+// tart exec has not returned, as when the guest's tart-guest-agent was restarted under it.
+var ErrSessionLost = errors.New("the command stopped running in the VM, but its session never ended: " +
+	"the guest's tart-guest-agent was probably restarted, which kills what it runs")
 
+// execPIDDir is where, in the guest, each command Exec runs writes its process id.
+const execPIDDir = "/tmp/mcc-exec"
+
+// execWrapper runs the command ($1) as the very process whose id it writes to $2, so that a
+// check from another session can say whether it is still there.
+const execWrapper = `mkdir -p ` + execPIDDir + ` && echo $$ > "$2" && exec /bin/bash -c "$1"`
+
+// execCheckScript says whether the process whose id is in $1 is still there: 0 if it is, 4 if
+// it is not, and 3 if it has not written its id yet.
+const execCheckScript = `[ -s "$1" ] || exit 3; kill -0 "$(cat "$1")" 2>/dev/null && exit 0; exit 4`
+
+// Exec runs a command in the guest through tart exec. tart exec does not return when the guest
+// agent it talks to is restarted, although the restart kills the command: it would wait for
+// ever, and a job's VM with it. So while it runs, Exec asks the guest every ExecCheckEvery,
+// in a session of its own, whether the command is still there, and gives up on it once the
+// guest has said twice that it is not.
 func (t *Tart) Exec(ctx context.Context, h executor.Handle, c executor.Command) (int, error) {
+	pidFile := fmt.Sprintf("%s/%d-%d", execPIDDir, time.Now().UnixNano(), execSeq.Add(1))
 	args := []string{"exec"}
 	if c.Stdin != nil {
 		args = append(args, "-i")
 	}
-	args = append(args, h.Name, "/bin/bash", "-c", c.Script)
-	cmd := exec.CommandContext(ctx, t.Bin, args...)
+	args = append(args, h.Name, "/bin/bash", "-c", execWrapper, "mcc-exec", c.Script, pidFile)
+	runCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	cmd := exec.CommandContext(runCtx, t.Bin, args...)
 	cmd.Stdin = c.Stdin
 	out := c.Output
 	if out == nil {
@@ -519,7 +566,25 @@ func (t *Tart) Exec(ctx context.Context, h executor.Handle, c executor.Command) 
 	cmd.Stdout, cmd.Stderr = out, out
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = 10 * time.Second
-	err := cmd.Run()
+	if err := cmd.Start(); err != nil {
+		return -1, err
+	}
+	var lost atomic.Bool
+	watched := make(chan struct{})
+	go func() {
+		defer close(watched)
+		if t.watchExec(runCtx, h, pidFile) {
+			lost.Store(true)
+			stop()
+		}
+	}()
+	err := cmd.Wait()
+	stop()
+	<-watched
+	if lost.Load() && ctx.Err() == nil {
+		t.Log.Warn("a command's session in the VM was lost", "vm", h.Name)
+		return -1, ErrSessionLost
+	}
 	var ee *exec.ExitError
 	if errors.As(err, &ee) && ctx.Err() == nil {
 		return ee.ExitCode(), nil
@@ -528,6 +593,61 @@ func (t *Tart) Exec(ctx context.Context, h executor.Handle, c executor.Command) 
 		return -1, err
 	}
 	return 0, nil
+}
+
+// execSeq tells apart the commands Exec starts in the same nanosecond.
+var execSeq atomic.Int64
+
+// watchExec checks every ExecCheckEvery until ctx ends whether the command that writes its id
+// to pidFile is still in the guest, and reports true once the guest has said twice in a row
+// that it is not. A check that cannot reach the guest, or that finds no id yet, says nothing
+// either way.
+func (t *Tart) watchExec(ctx context.Context, h executor.Handle, pidFile string) bool {
+	every := t.ExecCheckEvery
+	if every <= 0 {
+		every = time.Minute
+	}
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	gone := 0
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-tick.C:
+		}
+		checkCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		code := t.execCheck(checkCtx, h, pidFile)
+		cancel()
+		if ctx.Err() != nil {
+			return false
+		}
+		if code == 4 {
+			gone++
+		} else {
+			gone = 0
+		}
+		if gone >= 2 {
+			return true
+		}
+	}
+}
+
+// execCheck runs execCheckScript in the guest and returns its exit code, or -1 if it did not
+// run to an exit.
+func (t *Tart) execCheck(ctx context.Context, h executor.Handle, pidFile string) int {
+	cmd := exec.CommandContext(ctx, t.Bin, "exec", h.Name, "/bin/sh", "-c", execCheckScript, "mcc-check", pidFile)
+	cmd.Cancel = func() error { return cmd.Process.Kill() }
+	cmd.WaitDelay = 5 * time.Second
+	err := cmd.Run()
+	if err == nil {
+		return 0
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) && ctx.Err() == nil {
+		return ee.ExitCode()
+	}
+	return -1
 }
 
 // Stop halts and deletes a job's VM. It touches only a VM this agent wrote down as its own:

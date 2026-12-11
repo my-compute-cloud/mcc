@@ -247,7 +247,7 @@ milliseconds:
 | --- | --- |
 | `prepare` | Checking that the image is on the host. Long only when it had to be fetched |
 | `shares` | The job's cache and the copy of the host's Nix database |
-| `clone`, `boot` | A VM of its own, cloned from the image, and its start until it takes commands. `mount` follows in a Linux guest |
+| `clone`, `boot` | A VM of its own, cloned from the image, and its start until it takes commands. `mount` follows in a Linux guest: its own upgrades turned off, and the host's shares mounted |
 | `runner_copy` | Copying the host's runner into the guest. Short when the image has the same runner already, which is then used as it is |
 | `nix_setup` | Pointing the guest's Nix at the host's store and the job's cache |
 | `runner_connect` | The runner starting and opening its session with GitHub |
@@ -399,6 +399,17 @@ each VM then gets a smaller share of the host unless you set `cpus` and `memory_
 The image needs the Tart guest agent, `sudo` without a password, and Docker if jobs use
 `container:` or `services:`. Ours is `ghcr.io/my-compute-cloud/ubuntu-runner`.
 
+When a Linux guest boots, the agent stops and masks its own upgrades (`apt-daily*` and
+`unattended-upgrades`). A guest lives for one job, so its packages are the image's to keep
+current; and Ubuntu's upgrades start a few minutes after boot, when an upgrade of systemd
+restarts nearly every service, the Tart guest agent among them, which kills the job with it.
+
+Should something in a guest restart the Tart guest agent anyway, `tart exec` never returns for
+the command it was running, although the command is gone. So while a command runs the agent
+asks the guest once a minute, in a session of its own, whether it is still there, and when the
+guest says twice that it is not, ends the work as failed ("the command stopped running in the
+VM, but its session never ended") and deletes the VM, instead of holding its slot for ever.
+
 ### Container images that are already there
 
 A job that starts `mysql:8.4` as a service normally pulls it first, every time, because its VM
@@ -522,8 +533,9 @@ A job's VM is deleted when the job ends, and its downloads with it. With `cache_
 job gets one subdirectory of it as a writable share, and the entry command sets `MCC_CACHE_DIR`
 to it. What uses it is up to the image: ours points the download caches of npm, Yarn, pip, uv,
 Go modules, NuGet and Homebrew there, in `/etc/mcc/job-env`, which the entry command reads if
-the image has it. Rust and git checkouts are the agent's own doing, in any image: see
-[Rust](#rust) and [Git checkouts](#git-checkouts). A declared
+the image has it. Rust, git checkouts and GitHub's cache service are the agent's own doing, in
+any image: see [Rust](#rust), [Git checkouts](#git-checkouts) and
+[GitHub Actions' cache](#github-actions-cache). A declared
 task gets a cache only if its policy gives it one: see [A cache for a task](#a-cache-for-a-task).
 
 This is the one way a job can leave something for a later job, so decide who shares:
@@ -599,9 +611,9 @@ both because neither is right for every build:
   works with incremental compilation off (`CARGO_INCREMENTAL=0`), and sccache's documentation
   says a hit needs the same absolute paths: the same checkout path and the same cargo home.
   `SCCACHE_DIR` is set for you because it changes nothing unless a build runs sccache with no
-  other store. A workflow that sets `RUSTC_WRAPPER: sccache` with a store of its own, such as
-  `SCCACHE_GHA_ENABLED`, keeps using that store. To use the host's instead, leave the other
-  store off on these runners.
+  other store. A workflow that sets `RUSTC_WRAPPER: sccache` with a store of its own keeps
+  using that store. With `SCCACHE_GHA_ENABLED`, GitHub's cache, that store is the host's
+  disk as well: see [GitHub Actions' cache](#github-actions-cache).
 
 Different compilers, targets, profiles and flags can use one directory of either kind: each
 tool keeps their output apart, so a mismatch costs room and a rebuild, not a wrong build.
@@ -630,7 +642,13 @@ cannot be mistaken for another's. Before the runner starts, the entry command:
 - sets `core.alternateRefsCommand`, through `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>` and
   `GIT_CONFIG_VALUE_<n>` (after any the job's environment already has), to a script that
   lists the commits the store holds. Git tells GitHub it has those commits, and GitHub leaves
-  out what they hold.
+  out what they hold;
+- sets `init.templateDir`, the same way, to a copy of git's template that also has
+  `objects/info/alternates` naming the store. Every repository git makes in the job (`git
+  init`, `git clone`, so every `actions/checkout`) names the store in its own files, so
+  what reads it without git's environment finds the borrowed objects too: libgit2 reads only
+  that file, and Nix (a flake's `git+file` inputs, as `nix build` in a checkout reads them)
+  and cargo use libgit2.
 
 When the runner has exited, the entry command looks for repositories in the runner's work
 folder, `_work` (not in `_actions`, `_temp` or `_tool`), and for each:
@@ -650,10 +668,11 @@ clone (`filter:`) is not copied. Jobs on the host itself get the same, with the 
 
 What to know:
 
-- **Git run without the job's environment** cannot read objects that are only in the store.
-  That is git run with `sudo` or `env -i`, and a repository's `.git` copied somewhere else,
-  such as into a Docker build context, and read there. Run `git repack -a -d` in the
-  repository first: it copies what it borrowed into the repository's own objects. Steps of a
+- **A repository's `.git` copied somewhere else**, such as into a Docker build context, and
+  read there cannot read objects that are only in the store, and neither can a repository
+  made with `GIT_TEMPLATE_DIR` or `--template` (which replace the template) and read
+  without the job's environment. Run `git repack -a -d` in the repository first: it copies
+  what it borrowed into the repository's own objects. Steps of a
   [container job](https://docs.github.com/en/actions/using-jobs/running-jobs-in-a-container)
   do not get the variables and check out as before.
 - **The store only grows.** Each job that downloaded something adds a pack file. Nothing
@@ -664,6 +683,51 @@ What to know:
   after it, while its VM still holds a slot: a few seconds for a few hundred megabytes.
 - Two jobs at once on a Mac do not see what the other adds until it has ended, as for every
   other part of the cache.
+
+### GitHub Actions' cache
+
+`actions/cache`, the `cache:` option of the `setup-*` actions, `Swatinem/rust-cache` and
+sccache with `SCCACHE_GHA_ENABLED` all keep their caches in GitHub's cache service. Each restore downloads from GitHub's storage and each save uploads to it, at
+the speed of the host's connection. With a cache, a job's restores and saves go to the host's
+disk instead, in `$MCC_CACHE_DIR/actions-cache`, and the workflow is the one it would be on
+GitHub's runners.
+
+Before the runner starts, the entry command starts a small server for GitHub's cache service
+(version 2, the one github.com uses), on 127.0.0.1 in the job's VM, run by the runner's own
+Node. It puts a wrapper in the place of each of the runner's Node programs (`externals/node*/
+bin/node`, which moves to `node.mcc` beside it). The runner gives each JavaScript action the
+cache service's address in `ACTIONS_RESULTS_URL`, just before it starts Node and over anything
+the job's environment says, which is why it is Node that is wrapped. The wrapper gives the
+action the server's address instead, and records GitHub's. Actions that pass the address on,
+as sccache's does, pass on the server's.
+
+The server:
+
+- saves and restores entries as GitHub does: by key and version, a restore key matching the
+  newest entry its key begins, a save of an entry already there refused, and each entry in
+  the scope the job's token names. A job reads its own branch's entries first, then those of
+  the branches GitHub lets it read (a pull request's base, the default branch), and writes
+  only its own. An entry not restored for a week is removed;
+- asks GitHub for what it does not have, so the first job on a host still restores what
+  GitHub's cache holds. It saves only to the host;
+- passes everything else to GitHub as it was: artifacts, and the parts of the service it
+  does not serve.
+
+What to know:
+
+- **GitHub's cache is not written to.** A job on GitHub's own runners does not see what jobs
+  on this host saved, and the 10 GB limit of a repository's cache on GitHub does not apply
+  here. `cache_max_gb` does, for the whole of a repository's cache.
+- **What a job saves on a Mac** reaches the cache when it ends, as for every other part of the
+  cache, and what the server removes in a job's clone is not removed from the cache.
+- **Docker's `type=gha` cache** stays on GitHub's. BuildKit runs in a container of its own,
+  where the server's address, 127.0.0.1, is not the VM, so the `docker/*` actions are given
+  GitHub's address as before.
+- Steps of a [container
+  job](https://docs.github.com/en/actions/using-jobs/running-jobs-in-a-container) and
+  container actions use GitHub's cache as before.
+- The server's log is `~/.mcc-actions-cache/log` in the VM (the job's directory on the host,
+  for jobs on the host itself).
 
 ## Nix
 

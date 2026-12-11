@@ -5,10 +5,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -42,6 +44,9 @@ case "$1" in
         case "$*" in *"downloadComponent MetalToolchain"*) [ -e "` + dir + `/metal-fails" ] && { echo "the Metal Toolchain was downloaded but did not start working in 5 minutes"; exit 1; } ;; esac
         exit 0 ;;
       *"docker pull"*) cat > "` + dir + `/preloaded"; exit 0 ;;
+      *"kill -0"*) exit "$(cat "` + dir + `/check" 2>/dev/null || echo 0)" ;;
+      *hang-forever*) exec sleep 300 ;;
+      *sleep-a-while*) sleep 0.5; exit 0 ;;
     esac
     if [ "$2" = "-i" ]; then read -r line; echo "stdin:$line"; echo "Running job: build"; exit 3; fi ;;
 esac
@@ -57,15 +62,28 @@ exit 0
 	return tt, logf
 }
 
+// pidFileRe is the file a command run by Exec writes its process id to, which differs each time.
+var pidFileRe = regexp.MustCompile(regexp.QuoteMeta(execPIDDir) + `/[0-9]+-[0-9]+`)
+
+// calls is what the fake tart was asked, with each command's process id file as PIDFILE.
 func calls(t *testing.T, logf string) []string {
 	b, _ := os.ReadFile(logf)
 	var out []string
 	for _, l := range strings.Split(strings.TrimSpace(string(b)), "\n") {
 		if !strings.HasPrefix(l, "list") {
-			out = append(out, l)
+			out = append(out, pidFileRe.ReplaceAllString(l, "PIDFILE"))
 		}
 	}
 	return out
+}
+
+// execOf is how a command Exec runs appears among the calls.
+func execOf(vm, script string, stdin bool) string {
+	i := ""
+	if stdin {
+		i = "-i "
+	}
+	return "exec " + i + vm + " /bin/bash -c " + execWrapper + " mcc-exec " + script
 }
 
 func TestLifecycleCommands(t *testing.T) {
@@ -120,7 +138,7 @@ func TestLifecycleCommands(t *testing.T) {
 		"get mcc-a1 --format json",
 		"set mcc-a1 --cpu 4 --memory 8192 --disk-size 120 --random-mac",
 		"run mcc-a1 --no-graphics --net-softnet --dir=mcc-cache:/caches/acme --dir=mcc-runner:/runner/2.330.0:ro",
-		"exec -i mcc-a1 /bin/bash -c echo hi",
+		execOf("mcc-a1", "echo hi", true) + " PIDFILE",
 		"stop mcc-a1 --timeout 15",
 		"delete mcc-a1",
 	}
@@ -340,7 +358,7 @@ func TestXcodeIsCopiedIntoTheBaseOnce(t *testing.T) {
 	for _, want := range []string{
 		"set " + base + "-next --disk-size 58", // 50, an empty Xcode rounded up to 1, 5 spare, 2 for Metal
 		"run " + base + "-next --no-graphics",
-		"exec -i " + base + "-next /bin/bash -c set -euo pipefail",
+		execOf(base+"-next", "set -euo pipefail", true),
 		"xcodebuild -runFirstLaunch",
 		"xcodebuild -downloadComponent MetalToolchain",
 		"xcrun -sdk macosx metal --version",
@@ -521,5 +539,92 @@ func TestLinuxGuestSharesAreMountedBeforeTheJob(t *testing.T) {
 	_ = tt.Stop(ctx, h)
 	if !mounted() {
 		t.Fatalf("the shares were not mounted in the Linux guest: %q", calls(t, logf))
+	}
+}
+
+// sessionVM is a VM the fake tart runs commands in, and what its guest will say of a command
+// asked about: 0 still there, 4 gone, 3 not started, anything else no answer.
+func sessionVM(t *testing.T, check string) (*Tart, executor.Handle) {
+	t.Helper()
+	tt, logf := stubTart(t)
+	tt.ExecCheckEvery = 20 * time.Millisecond
+	if check != "" {
+		if err := os.WriteFile(filepath.Join(filepath.Dir(logf), "check"), []byte(check), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return tt, executor.Handle{Name: "mcc-a1"}
+}
+
+// A guest agent restarted under a command kills it but leaves tart exec waiting for ever. The
+// job's VM, its slot and the host's drain all waited with it, for days.
+func TestACommandGoneFromTheGuestEndsItsExec(t *testing.T) {
+	tt, h := sessionVM(t, "4")
+	done := make(chan struct{})
+	var code int
+	var err error
+	go func() {
+		code, err = tt.Exec(context.Background(), h, executor.Command{Script: "hang-forever"})
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(20 * time.Second):
+		t.Fatal("Exec still waits on a command the guest says is gone")
+	}
+	if !errors.Is(err, ErrSessionLost) || code != -1 {
+		t.Fatalf("Exec: code %d, %v", code, err)
+	}
+}
+
+func TestACommandStillInTheGuestIsLeftToFinish(t *testing.T) {
+	for _, c := range []struct{ name, check string }{
+		{"still there", "0"},
+		{"not started yet", "3"},
+		{"no answer from the guest", "7"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tt, h := sessionVM(t, c.check)
+			code, err := tt.Exec(context.Background(), h, executor.Command{Script: "sleep-a-while"})
+			if err != nil || code != 0 {
+				t.Fatalf("Exec: code %d, %v", code, err)
+			}
+		})
+	}
+}
+
+func TestALinuxGuestDoesNotUpgradeItselfWhileItWorks(t *testing.T) {
+	tt, logf := stubTart(t)
+	ctx := context.Background()
+	img := protocol.ImageSpec{Name: "ubuntu", Source: "ghcr.io/my-compute-cloud/ubuntu-runner:24.04", Platform: "linux"}
+	if err := tt.Prepare(ctx, img); err != nil {
+		t.Fatal(err)
+	}
+	// With nothing shared too: the guest upgrades itself whether or not it mounts anything.
+	h, err := tt.Start(ctx, "bare", img, executor.StartOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = tt.Stop(ctx, h)
+	b, _ := os.ReadFile(logf)
+	for _, want := range []string{"exec mcc-bare /bin/bash -c", "unattended-upgrades.service", "sudo systemctl mask $units"} {
+		if !strings.Contains(string(b), want) {
+			t.Fatalf("missing %q in what the Linux guest was asked:\n%s", want, b)
+		}
+	}
+	// A macOS guest is asked nothing of the kind.
+	mac := protocol.ImageSpec{Name: "tahoe", Source: "ghcr.io/x:tahoe", Platform: "darwin"}
+	if err := tt.Prepare(ctx, mac); err != nil {
+		t.Fatal(err)
+	}
+	h, err = tt.Start(ctx, "mac", mac, executor.StartOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = tt.Stop(ctx, h)
+	for _, c := range calls(t, logf) {
+		if strings.HasPrefix(c, "exec mcc-mac") && !strings.HasSuffix(c, " true") {
+			t.Fatalf("a macOS guest was asked %q", c)
+		}
 	}
 }

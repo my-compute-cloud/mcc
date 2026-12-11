@@ -144,7 +144,7 @@ func warmUpScriptFor(image protocol.ImageSpec) string {
 
 // githubRunnerScript is the fixed entry command for the github-runner workload. The JIT
 // configuration arrives on stdin so it never appears in a process list on the host.
-const githubRunnerScript = `set -euo pipefail
+var githubRunnerScript = `set -euo pipefail
 IFS= read -r JIT
 SHARES="/Volumes/My Shared Files"
 SHARES_URL="/Volumes/My%20Shared%20Files"
@@ -183,16 +183,18 @@ fi
 ` + gitStore + `mcc_git_store "$HOME" || true
 echo "` + stageMarker + stageRunnerConnect + `"
 cd "$RUNNER"
+` + actionsCache + `mcc_actions_cache start "$RUNNER" "$HOME/.mcc-actions-cache" || true
 # Not exec: when the job has ended, what it fetched is kept for the next one.
 rc=0
 ./run.sh --jitconfig "$JIT" || rc=$?
+mcc_actions_cache stop || true
 mcc_git_keep "$RUNNER/_work" || true
 mcc_nix_keep || true
 exit $rc
 `
 
 // githubRunnerScriptLinux is the same for Linux guests.
-const githubRunnerScriptLinux = `set -euo pipefail
+var githubRunnerScriptLinux = `set -euo pipefail
 IFS= read -r JIT
 SHARES="` + executor.LinuxSharesDir + `"
 SHARES_URL="$SHARES"
@@ -227,9 +229,11 @@ fi
 ` + gitStore + `mcc_git_store "$HOME" || true
 echo "` + stageMarker + stageRunnerConnect + `"
 cd "$RUNNER"
+` + actionsCache + `mcc_actions_cache start "$RUNNER" "$HOME/.mcc-actions-cache" || true
 # Not exec: when the job has ended, what it fetched is kept for the next one.
 rc=0
 ./run.sh --jitconfig "$JIT" || rc=$?
+mcc_actions_cache stop || true
 mcc_git_keep "$RUNNER/_work" || true
 mcc_nix_keep || true
 exit $rc
@@ -239,16 +243,18 @@ exit $rc
 // has copied the host's runner into the work's directory. The JIT configuration goes to the
 // runner in its environment, which the runner reads and clears, and not on its command line,
 // where every account on the host could read it.
-const hostRunnerScript = `set -euo pipefail
+var hostRunnerScript = `set -euo pipefail
 IFS= read -r JIT
 ` + rustCache + `mcc_rust_cache || true
 ` + gitStore + `mcc_git_store "$MCC_JOB_DIR" || true
 cd "$MCC_JOB_DIR/` + runnerShare + `"
+` + actionsCache + `mcc_actions_cache start "$PWD" "$MCC_JOB_DIR/.mcc-actions-cache" || true
 export ACTIONS_RUNNER_INPUT_JITCONFIG="$JIT"
 unset JIT
 # Not exec: when the job has ended, what it fetched is kept for the next one.
 rc=0
 ./run.sh || rc=$?
+mcc_actions_cache stop || true
 mcc_git_keep "$MCC_JOB_DIR/` + runnerShare + `/_work" || true
 exit $rc
 `

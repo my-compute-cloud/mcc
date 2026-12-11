@@ -78,6 +78,8 @@ git init -q && git remote add origin "file://$ORIGIN"
 `+fetch+`git checkout -q -B main refs/remotes/origin/main
 test "$(head -1 f200)" = 200
 git fsck --no-progress --no-dangling >&2
+# As libgit2 reads it (Nix's flake inputs, cargo): without git's environment variables.
+env -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_CONFIG_COUNT git fsck --no-progress --no-dangling >&2
 if [ "$(git rev-parse --is-shallow-repository)" = false ]; then
   git log --format=%H >/dev/null
 fi
@@ -171,8 +173,8 @@ func TestGitSettingsAlreadyInTheEnvironmentAreKept(t *testing.T) {
 	w := newGitWorld(t)
 	got := w.sh("", `export MCC_CACHE_DIR="`+w.cache+`" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=me
 `+gitStore+`mcc_git_store "$HOME"
-echo "$GIT_CONFIG_COUNT $GIT_CONFIG_KEY_0=$GIT_CONFIG_VALUE_0 $GIT_CONFIG_KEY_1"`)
-	if got != "2 user.name=me core.alternateRefsCommand" {
+echo "$GIT_CONFIG_COUNT $GIT_CONFIG_KEY_0=$GIT_CONFIG_VALUE_0 $GIT_CONFIG_KEY_1 $GIT_CONFIG_KEY_2"`)
+	if got != "3 user.name=me core.alternateRefsCommand init.templateDir" {
 		t.Errorf("got %q", got)
 	}
 }
