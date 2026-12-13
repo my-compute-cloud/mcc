@@ -81,6 +81,8 @@ type machine struct {
 	qemu    *exec.Cmd
 	exited  chan struct{}
 	helpers []*helper
+	// cpus and memoryMB are what QEMU was given.
+	cpus, memoryMB int
 }
 
 // helper is a process that serves a VM, such as a virtiofsd.

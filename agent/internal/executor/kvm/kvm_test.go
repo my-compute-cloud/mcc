@@ -378,6 +378,10 @@ func TestDiskIsNotShrunkAndDefaultsApply(t *testing.T) {
 			t.Errorf("qemu was not given %q in:\n%s", want, qemu)
 		}
 	}
+	// What it says the VM was given is what QEMU was, defaults and all.
+	if m, ok := k.Machine(h); !ok || m != (executor.Machine{OS: "linux", CPUs: 2, MemoryMB: 4096}) {
+		t.Errorf("machine: %+v %v", m, ok)
+	}
 	// No shares: no shared memory, no firmware on x86, and nothing mounted.
 	for _, not := range []string{"memory-backend", "pflash", "vhost-user"} {
 		if strings.Contains(qemu, not) {

@@ -196,9 +196,19 @@
         "code": { "type": "string", "description": "Why it failed, for the control plane to act on: refused_policy (the host's own rules forbid it; trying again will not help), refused_capacity (no room just now), timeout (a task ran past its limit) or stopped (a task was stopped before it ended). Absent otherwise" },
         "exit_code": { "type": "integer", "description": "A task's exit code, when it ran to an exit. Absent means 0" },
         "timings": { "type": "array", "items": { "$ref": "#/$defs/StageTiming" }, "description": "The stages of the start that have ended so far, in order, for whoever asks why a job was slow to start. Sent with running and with the last status" },
-        "usage": { "$ref": "#/$defs/WorkUsage", "description": "What the work used in all. Sent with the last status, by an agent that measured it" }
+        "usage": { "$ref": "#/$defs/WorkUsage", "description": "What the work used in all. Sent with the last status, by an agent that measured it" },
+        "machine": { "$ref": "#/$defs/WorkMachine", "description": "The machine the work was given, as it has it. Sent with running and with the last status, by an agent whose executor can say" }
       },
       "required": ["assignment_id", "state"]
+    },
+    "WorkMachine": {
+      "type": "object",
+      "description": "What a piece of work ran on: its VM, or the host itself for work run there.",
+      "properties": {
+        "os": { "type": "string", "description": "The system it runs: darwin or linux" },
+        "cpus": { "type": "integer" },
+        "memory_mb": { "type": "integer" }
+      }
     },
     "WorkUsage": {
       "type": "object",

@@ -26,6 +26,20 @@ type Resources struct {
 	DiskGB int
 }
 
+// Machine is what a piece of work was given: the system its machine runs, and its CPUs and
+// memory. For work on the host itself, it is the host.
+type Machine struct {
+	OS       string
+	CPUs     int
+	MemoryMB int
+}
+
+// Sized is an executor that can say what machine it gave a piece of work, as the machine
+// itself has it rather than as it was asked for: an image may set its own size.
+type Sized interface {
+	Machine(h Handle) (Machine, bool)
+}
+
 // SharedDir is a host directory mounted in the guest.
 type SharedDir struct {
 	Path string

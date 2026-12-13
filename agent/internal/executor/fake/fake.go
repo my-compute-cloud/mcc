@@ -53,6 +53,17 @@ type Fake struct {
 	During func(h executor.Handle, script string)
 	// Using is what every running machine says it uses (executor.Metered).
 	Using executor.Usage
+	// Gives is the machine every running machine says it is (executor.Sized), when set.
+	Gives executor.Machine
+}
+
+func (f *Fake) Machine(h executor.Handle) (executor.Machine, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.vms[h.AssignmentID]; !ok || f.Gives.CPUs == 0 {
+		return executor.Machine{}, false
+	}
+	return f.Gives, true
 }
 
 func (f *Fake) Usage(h executor.Handle) (executor.Usage, bool) {

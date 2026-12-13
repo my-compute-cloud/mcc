@@ -47,3 +47,36 @@ func TestWorkSaysWhatItUsesWhileItRunsAndWhenItEnds(t *testing.T) {
 		t.Errorf("usage = %v", u)
 	}
 }
+
+func TestWorkSaysWhatMachineItWasGiven(t *testing.T) {
+	f := fake.New()
+	f.JobDuration = 200 * time.Millisecond
+	// What the executor says the machine is, not what the policy asked for, is what is told.
+	f.Gives = executor.Machine{OS: "linux", CPUs: 6, MemoryMB: 12288}
+	cp, _, _ := startAgentOpts(t, config.DefaultPolicy(), f, func(*Options) {})
+	<-cp.hellos
+	cp.next(func(m map[string]any) bool {
+		imgs, _ := m["images_ready"].([]any)
+		return m["type"] == "capacity" && len(imgs) == 1
+	})
+	cp.send(startMsg("a1"))
+	want := map[string]any{"os": "linux", "cpus": float64(6), "memory_mb": float64(12288)}
+	for _, state := range []string{"running", "finished"} {
+		m := cp.next(status("a1", state))
+		if got, _ := m["machine"].(map[string]any); !equalMaps(got, want) {
+			t.Errorf("%s: machine = %v", state, m["machine"])
+		}
+	}
+}
+
+func equalMaps(a, b map[string]any) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range b {
+		if a[k] != v {
+			return false
+		}
+	}
+	return true
+}

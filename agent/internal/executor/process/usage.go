@@ -49,3 +49,13 @@ func endedUsage(st *os.ProcessState) (executor.Usage, bool) {
 	}
 	return u, true
 }
+
+// Machine is the host, for work of this executor's that is running or has run.
+func (p *Process) Machine(h executor.Handle) (executor.Machine, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.jobs[h.AssignmentID] == nil || p.Host.CPUs == 0 {
+		return executor.Machine{}, false
+	}
+	return p.Host, true
+}

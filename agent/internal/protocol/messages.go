@@ -240,6 +240,16 @@ type Status struct {
 	Timings []StageTiming `json:"timings,omitempty"`
 	// What the work used in all. Sent with the last status, by an agent that measured it
 	Usage WorkUsage `json:"usage,omitempty"`
+	// The machine the work was given, as it has it. Sent with running and with the last status, by an agent whose executor can say
+	Machine WorkMachine `json:"machine,omitempty"`
+}
+
+// WorkMachine: What a piece of work ran on: its VM, or the host itself for work run there.
+type WorkMachine struct {
+	// The system it runs: darwin or linux
+	OS       string `json:"os,omitempty"`
+	Cpus     int    `json:"cpus,omitempty"`
+	MemoryMb int    `json:"memory_mb,omitempty"`
 }
 
 // WorkUsage: What one piece of work used: its VM, or its processes on the host.

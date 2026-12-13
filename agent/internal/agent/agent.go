@@ -138,6 +138,8 @@ type assignment struct {
 	tl *timeline
 	// meter measures what its work uses, once it has a machine and its executor can say.
 	meter *workMeter
+	// machine is what its work was given, once it has a machine and its executor can say.
+	machine protocol.WorkMachine
 }
 
 // Agent is the one agent of a machine. What is true of the machine is here: how much runs at
@@ -625,6 +627,9 @@ func (c *cloud) setState(id string, s protocol.AgentAssignmentState, reason stri
 	}
 	if as.tl != nil && (isTerminal(s) || s == protocol.AgentAssignmentStateRunning) {
 		st.Timings = as.tl.list()
+	}
+	if isTerminal(s) || s == protocol.AgentAssignmentStateRunning {
+		st.Machine = as.machine
 	}
 	c.mu.Unlock()
 	delivered := c.send(st)

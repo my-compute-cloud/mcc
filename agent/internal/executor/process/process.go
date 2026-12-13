@@ -48,6 +48,8 @@ type Process struct {
 	// Grace is how long work has to end after it is asked to, before it is killed.
 	Grace time.Duration
 	Log   *slog.Logger
+	// Host is the machine work runs on: the host itself, all of it.
+	Host executor.Machine
 
 	mu   sync.Mutex
 	jobs map[string]*job

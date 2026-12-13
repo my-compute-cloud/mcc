@@ -23,9 +23,17 @@ type workMeter struct {
 	seen   bool
 }
 
-// meter starts measuring an assignment's work, if its executor can. A warm VM has been running
-// before the work came, so only what it uses from now on is counted.
+// meter starts measuring an assignment's work, if its executor can, and notes the machine it
+// was given, if its executor can say. A warm VM has been running before the work came, so only
+// what it uses from now on is counted.
 func (c *cloud) meter(as *assignment, ex executor.Executor, h executor.Handle, warm bool) {
+	if sz, ok := ex.(executor.Sized); ok {
+		if mc, ok := sz.Machine(h); ok {
+			c.mu.Lock()
+			as.machine = protocol.WorkMachine{OS: mc.OS, Cpus: mc.CPUs, MemoryMb: mc.MemoryMB}
+			c.mu.Unlock()
+		}
+	}
 	m, ok := ex.(executor.Metered)
 	if !ok {
 		return

@@ -387,6 +387,7 @@ func run(args []string) error {
 			work = filepath.Join(dir, "work")
 		}
 		px := process.New(work, filepath.Join(dir, "host-jobs"), policy.HostTasks.User, log)
+		px.Host = executor.Machine{OS: runtime.GOOS, CPUs: runtime.NumCPU(), MemoryMB: hostMemoryMB()}
 		for _, problem := range px.Preflight(ctx) {
 			log.Warn("this host is not ready to run work without a VM", "problem", problem)
 		}

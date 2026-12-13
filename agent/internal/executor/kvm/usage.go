@@ -17,3 +17,14 @@ func (k *KVM) Usage(h executor.Handle) (executor.Usage, bool) {
 	u, ok := procstat.Process(m.qemu.Process.Pid)
 	return executor.Usage{CPU: u.CPU, Memory: u.Memory}, ok
 }
+
+// Machine is what a VM's QEMU was given. Every guest of this executor is Linux.
+func (k *KVM) Machine(h executor.Handle) (executor.Machine, bool) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	m := k.running[h.Name]
+	if m == nil || m.cpus == 0 {
+		return executor.Machine{}, false
+	}
+	return executor.Machine{OS: "linux", CPUs: m.cpus, MemoryMB: m.memoryMB}, true
+}

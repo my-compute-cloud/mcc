@@ -29,7 +29,7 @@ func stubTart(t *testing.T) (*Tart, string) {
 echo "$*" >> "` + logf + `"
 VMS="` + vms + `"
 case "$1" in
-  get) echo '{"Disk":50}' ;;
+  get) echo '{"Disk":50,"CPU":4,"Memory":8192,"OS":"darwin"}' ;;
   fqn) echo "$2@sha256:$(cat "` + dir + `/digest" 2>/dev/null)" ;;
   list)
     printf '['; sep=''; while read -r n; do [ -n "$n" ] && printf '%s{"Name":"%s","Source":"local","Running":false}' "$sep" "$n" && sep=','; done < "$VMS"; printf ']\n' ;;
@@ -117,6 +117,10 @@ func TestLifecycleCommands(t *testing.T) {
 	if err != nil || code != 3 || !strings.Contains(out.String(), "stdin:jit") {
 		t.Fatalf("exec: code=%d err=%v out=%q", code, err, out.String())
 	}
+	// What the VM was given is what Tart says once it is sized.
+	if m, ok := tt.Machine(h); !ok || m != (executor.Machine{OS: "darwin", CPUs: 4, MemoryMB: 8192}) {
+		t.Fatalf("machine: %+v %v", m, ok)
+	}
 	listed, _ := tt.List(ctx)
 	if len(listed) != 1 || listed[0].AssignmentID != "a1" {
 		t.Fatalf("list: %+v", listed)
@@ -126,6 +130,9 @@ func TestLifecycleCommands(t *testing.T) {
 	}
 	if listed, _ := tt.List(ctx); len(listed) != 0 {
 		t.Fatalf("VM not deleted: %+v", listed)
+	}
+	if _, ok := tt.Machine(h); ok {
+		t.Fatal("a stopped VM still has a machine")
 	}
 
 	want := []string{
@@ -137,6 +144,7 @@ func TestLifecycleCommands(t *testing.T) {
 		"clone " + base + " mcc-a1",
 		"get mcc-a1 --format json",
 		"set mcc-a1 --cpu 4 --memory 8192 --disk-size 120 --random-mac",
+		"get mcc-a1 --format json",
 		"run mcc-a1 --no-graphics --net-softnet --dir=mcc-cache:/caches/acme --dir=mcc-runner:/runner/2.330.0:ro",
 		execOf("mcc-a1", "echo hi", true) + " PIDFILE",
 		"stop mcc-a1 --timeout 15",

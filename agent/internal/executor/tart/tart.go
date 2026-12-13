@@ -61,13 +61,14 @@ type Tart struct {
 	Preload []string
 
 	mu      sync.Mutex
-	builds  map[string]int       // base -> how many times this agent has built it
-	running map[string]*exec.Cmd // VM name -> `tart run` process
-	vmPID   map[string]int       // VM name -> the process its guest runs in, once found
-	made    map[string]bool      // job VMs this agent made, when there is no Dir to keep them in
-	prepMu  sync.Mutex           // serialises image pulls
-	built   map[string]string    // base name -> the image digest it was built from
-	xcode   xcodeInfo            // the host Xcode's version, read at most once a minute
+	builds  map[string]int              // base -> how many times this agent has built it
+	running map[string]*exec.Cmd        // VM name -> `tart run` process
+	vmPID   map[string]int              // VM name -> the process its guest runs in, once found
+	machine map[string]executor.Machine // VM name -> its system, CPUs and memory, as Tart has them
+	made    map[string]bool             // job VMs this agent made, when there is no Dir to keep them in
+	prepMu  sync.Mutex                  // serialises image pulls
+	built   map[string]string           // base name -> the image digest it was built from
+	xcode   xcodeInfo                   // the host Xcode's version, read at most once a minute
 }
 
 func New(log *slog.Logger) *Tart {
@@ -334,17 +335,36 @@ func (t *Tart) pruneBases(ctx context.Context, source, keep string) {
 	}
 }
 
-// diskGB is a VM's disk size, or 0 when Tart does not report one.
-func (t *Tart) diskGB(ctx context.Context, name string) int {
+// vmConfig is what Tart says of a VM's configuration.
+type vmConfig struct {
+	OS     string `json:"OS"`
+	CPU    int    `json:"CPU"`
+	Memory int    `json:"Memory"`
+	Disk   int    `json:"Disk"`
+}
+
+func (t *Tart) info(ctx context.Context, name string) (vmConfig, bool) {
+	var info vmConfig
 	out, err := t.run(ctx, "get", name, "--format", "json")
 	if err != nil {
-		return 0
+		return info, false
 	}
-	var info struct {
-		Disk int `json:"Disk"`
-	}
-	_ = json.Unmarshal([]byte(out), &info)
+	return info, json.Unmarshal([]byte(out), &info) == nil
+}
+
+// diskGB is a VM's disk size, or 0 when Tart does not report one.
+func (t *Tart) diskGB(ctx context.Context, name string) int {
+	info, _ := t.info(ctx, name)
 	return info.Disk
+}
+
+// Machine is what a VM this agent made was given, as Tart read it once the VM was sized: the
+// image's own size where the policy set none.
+func (t *Tart) Machine(h executor.Handle) (executor.Machine, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	m, ok := t.machine[h.Name]
+	return m, ok
 }
 
 // boot starts a VM and waits for its guest agent. The VM is not tied to ctx: it lives until
@@ -409,6 +429,7 @@ func (t *Tart) halt(ctx context.Context, name string, seconds int) {
 	cmd := t.running[name]
 	delete(t.running, name)
 	delete(t.vmPID, name)
+	delete(t.machine, name)
 	t.mu.Unlock()
 	if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()
@@ -453,6 +474,14 @@ func (t *Tart) Start(ctx context.Context, assignmentID string, image protocol.Im
 	if _, err := t.run(ctx, set...); err != nil {
 		_ = t.Stop(context.Background(), h)
 		return h, err
+	}
+	if info, ok := t.info(ctx, h.Name); ok && info.CPU > 0 {
+		t.mu.Lock()
+		if t.machine == nil {
+			t.machine = map[string]executor.Machine{}
+		}
+		t.machine[h.Name] = executor.Machine{OS: info.OS, CPUs: info.CPU, MemoryMB: info.Memory}
+		t.mu.Unlock()
 	}
 
 	var args []string

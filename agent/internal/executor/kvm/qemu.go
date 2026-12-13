@@ -53,6 +53,7 @@ func (k *KVM) qemuArgs(s bootSpec, m *machine, publicKey string, shares []share)
 	}
 	// Huge pages come in twos of megabytes.
 	memory -= memory % 2
+	m.cpus, m.memoryMB = cpus, memory
 
 	machine := "q35,accel=kvm"
 	if k.Arch == "arm64" {
