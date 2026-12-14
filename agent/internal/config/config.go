@@ -135,6 +135,14 @@ type Policy struct {
 	// CacheMaxGB is the size above which the least recently used caches are deleted. Zero
 	// means no limit.
 	CacheMaxGB int `json:"cache_max_gb"`
+	// MinFreeDisk is the free space below which the host takes no new work, on any volume it
+	// keeps VMs, warm VMs' slots or job caches on: a percentage of that volume ("5%") or a size
+	// ("50GB", "1TB"). A VM's disk grows on the host as its guest writes, and on a full volume
+	// the guest's writes fail and its job hangs. Empty means 5%.
+	MinFreeDisk string `json:"min_free_disk"`
+	// ResumeFreeDisk is the free space at which the host takes work again, of the same kinds.
+	// Empty means half as much again as MinFreeDisk.
+	ResumeFreeDisk string `json:"resume_free_disk"`
 	// ShareNixStore shares this host's Nix store with each job's VM, read-only, so that
 	// Nix in the VM copies what the host already has instead of building or downloading it.
 	// Every job on the host can then read everything in the store.
@@ -580,6 +588,12 @@ func (p Policy) Validate() error {
 	}
 	if p.DiskGB < 0 || p.CacheMaxGB < 0 {
 		return fmt.Errorf("policy: disk_gb and cache_max_gb must not be negative")
+	}
+	if _, err := ParseDiskSpace(p.MinFreeDisk); p.MinFreeDisk != "" && err != nil {
+		return fmt.Errorf("policy: min_free_disk: %w", err)
+	}
+	if _, err := ParseDiskSpace(p.ResumeFreeDisk); p.ResumeFreeDisk != "" && err != nil {
+		return fmt.Errorf("policy: resume_free_disk: %w", err)
 	}
 	if p.Xcode != "" && (!filepath.IsAbs(p.Xcode) || !strings.HasSuffix(strings.TrimSuffix(p.Xcode, "/"), ".app")) {
 		return fmt.Errorf("policy: xcode must be the full path of an Xcode.app")

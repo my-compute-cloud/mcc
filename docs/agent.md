@@ -217,6 +217,21 @@ takes no new work and returns once nothing is running; `mcc resume` undoes it. O
 host's owner can drain it: the agent listens for this on `agent.sock` in its state directory,
 which only its own account can open.
 
+### When the disk is nearly full
+
+A VM's disk grows on the host as its guest writes. On a full volume the guest's writes fail,
+Linux remounts its filesystem read-only, and its job hangs in whatever step writes next. So
+the agent drains by itself while any volume it keeps VMs, warm VMs' slots or job caches on has
+less free than `min_free_disk`, and takes work again by itself once every one has
+`resume_free_disk`. Each is a share of the volume, such as `"5%"`, or a size, such as
+`"50GB"`. By default a host drains under 5% free and takes work again at 7.5%; setting only
+`min_free_disk` resumes at half as much again. `mcc resume` does not undo it: freeing space
+does. `mcc check` and `mcc status` say when a host is draining for this.
+
+What already runs goes on. While it does, the agent asks each VM every 30 seconds to write a
+file, and a job whose VM answers that its filesystem is read-only is ended as failed, saying
+so, instead of hanging until GitHub gives up on it.
+
 ## Debugging, and running a build of your own
 
 When a runner exits before it takes a job, the failure says what the runner said last
@@ -326,6 +341,8 @@ ignored the report would only be refused.
 | `cache_dir` | none | Host directory where jobs keep downloads between runs; see below |
 | `cache_scope` | `runner` | Who shares a cache: `runner` or `host` |
 | `cache_max_gb` | no limit | Above this, the least recently used caches are deleted |
+| `min_free_disk` | `5%` | Free space, as a share of the volume or a size such as `"50GB"`, below which the host takes no new work; see [When the disk is nearly full](#when-the-disk-is-nearly-full) |
+| `resume_free_disk` | 1.5 × `min_free_disk` | Free space at which it takes work again |
 | `share_nix_store` | `false` | Share this host's Nix store with each job's VM, read-only; see [Nix](#nix) |
 | `warm_vms` | `max_vms` | The most VMs this host keeps booted and waiting for its pools, over all images, of which at most two of a macOS image; 0 for none. See [Warm VMs](#warm-vms). Mac hosts only. |
 | `host_tasks` | off | Lets work run on the host itself, without a VM; see [below](#jobs-on-the-host-itself) |

@@ -576,7 +576,7 @@ func (c *cloud) executeInSlot(ctx context.Context, as *assignment, m protocol.St
 			lg.Warn("running without the host's Nix store", "err", err)
 		}
 	}
-	return c.runRunner(ctx, as, m, lg, c.o.Executor, h, entryScript(m.Image), nil, stageRunnerCopy)
+	return c.runRunner(ctx, as, m, lg, c.o.Executor, h, entryScript(m.Image), nil, stageRunnerCopy, true)
 }
 
 // lineWriter keeps what is written to it in a lastLines, line by line.

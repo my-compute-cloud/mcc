@@ -597,13 +597,14 @@ func (c *cloud) executeTask(ctx context.Context, as *assignment, m protocol.Star
 
 	started = true
 	var reason string
-	ran, reason = c.runToExit(ctx, as, m, lg, ex, h, taskCommand(m.Workload, spec, hooks, `"$`+process.JobDirEnv+`/`+taskShare+`"`, cache), spec.Timeout())
+	ran, reason = c.runToExit(ctx, as, m, lg, ex, h, taskCommand(m.Workload, spec, hooks, `"$`+process.JobDirEnv+`/`+taskShare+`"`, cache), spec.Timeout(), false)
 	return ran, reason
 }
 
 // runToExit runs a task's or a script's command where the executor has made room for it, until
-// it exits, is stopped, or reaches the sooner of the owner's time limit and the request's.
-func (c *cloud) runToExit(ctx context.Context, as *assignment, m protocol.Start, lg *slog.Logger, ex executor.Executor, h executor.Handle, cmd executor.Command, limit time.Duration) (bool, string) {
+// it exits, is stopped, or reaches the sooner of the owner's time limit and the request's. guest
+// is true when that is a VM, whose disk it then watches (guestdisk.go).
+func (c *cloud) runToExit(ctx context.Context, as *assignment, m protocol.Start, lg *slog.Logger, ex executor.Executor, h executor.Handle, cmd executor.Command, limit time.Duration, guest bool) (bool, string) {
 	if t := time.Duration(m.Workload.TimeoutSeconds) * time.Second; t > 0 && t < limit {
 		limit = t
 	}
@@ -644,9 +645,15 @@ func (c *cloud) runToExit(ctx context.Context, as *assignment, m protocol.Start,
 
 	c.setState(as.id, protocol.AgentAssignmentStateRunning, "")
 	cmd.Output = out
+	if guest {
+		defer c.watchGuestDisk(tctx, as, ex, h, lg)()
+	}
 	code, err := ex.Exec(tctx, h, cmd)
 
 	switch {
+	case c.fault(as) != "":
+		end(nil, "failed")
+		return false, c.fault(as)
 	case c.stopReason(as) != "":
 		c.setOutcome(as, codeStopped, 0)
 		end(nil, codeStopped)
@@ -903,7 +910,7 @@ func (c *cloud) executeOnHost(ctx context.Context, as *assignment, m protocol.St
 	if err != nil {
 		return false, fmt.Sprintf("preparing the work's directory: %v", err)
 	}
-	return c.runRunner(ctx, as, m, lg, ex, h, hostRunnerScript, env, stageRunnerConnect)
+	return c.runRunner(ctx, as, m, lg, ex, h, hostRunnerScript, env, stageRunnerConnect, false)
 }
 
 func (c *cloud) execute(ctx context.Context, as *assignment, m protocol.Start, lg *slog.Logger) (bool, string) {
@@ -1020,21 +1027,22 @@ func (c *cloud) execute(ctx context.Context, as *assignment, m protocol.Start, l
 	if m.Workload.Kind == workloadTask {
 		taskRan(false)
 		ran, reason := c.runToExit(ctx, as, m, lg, c.o.Executor, h,
-			taskCommand(m.Workload, spec, hooks, guestTaskFiles(guestPlatform(m.Image)), taskCache), spec.Timeout())
+			taskCommand(m.Workload, spec, hooks, guestTaskFiles(guestPlatform(m.Image)), taskCache), spec.Timeout(), true)
 		taskRan(ran)
 		return ran, reason
 	}
 	if !runner {
 		return c.runToExit(ctx, as, m, lg, c.o.Executor, h,
-			executor.Command{Script: scriptEntry, Stdin: strings.NewReader(m.Workload.Script)}, c.o.Policy.ScriptTimeout())
+			executor.Command{Script: scriptEntry, Stdin: strings.NewReader(m.Workload.Script)}, c.o.Policy.ScriptTimeout(), true)
 	}
-	return c.runRunner(ctx, as, m, lg, c.o.Executor, h, entryScript(m.Image), nil, stageRunnerCopy)
+	return c.runRunner(ctx, as, m, lg, c.o.Executor, h, entryScript(m.Image), nil, stageRunnerCopy, true)
 }
 
 // runRunner runs the runner's entry command where the executor has made room for it, and
 // watches its output for the job being taken, and until then for the stages on the way to it.
-// first is the stage the entry command begins with.
-func (c *cloud) runRunner(ctx context.Context, as *assignment, m protocol.Start, lg *slog.Logger, ex executor.Executor, h executor.Handle, script string, env []string, first string) (bool, string) {
+// first is the stage the entry command begins with. guest is true when it runs in a VM, whose
+// disk it then watches (guestdisk.go).
+func (c *cloud) runRunner(ctx context.Context, as *assignment, m protocol.Start, lg *slog.Logger, ex executor.Executor, h executor.Handle, script string, env []string, first string, guest bool) (bool, string) {
 	var busy atomic.Bool
 	// What the runner said last before any job, kept to explain a runner that never took one.
 	var last lastLines
@@ -1081,6 +1089,9 @@ func (c *cloud) runRunner(ctx context.Context, as *assignment, m protocol.Start,
 
 	c.setState(as.id, protocol.AgentAssignmentStateRunning, "")
 	as.tl.stage(first)
+	if guest {
+		defer c.watchGuestDisk(ctx, as, ex, h, lg)()
+	}
 	code, err := ex.Exec(ctx, h, executor.Command{
 		Script: script,
 		Env:    env,
@@ -1092,6 +1103,8 @@ func (c *cloud) runRunner(ctx context.Context, as *assignment, m protocol.Start,
 	as.tl.stage("")
 
 	switch {
+	case c.fault(as) != "":
+		return false, c.fault(as)
 	case c.stopReason(as) != "":
 		return true, c.stopReason(as)
 	case err != nil:

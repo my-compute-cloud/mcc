@@ -11,12 +11,14 @@ import (
 )
 
 // A draining agent takes no new work and lets what it has finish. It drains before it
-// switches to a newer version of itself, and when the host's owner asks it to.
+// switches to a newer version of itself, when the host's owner asks it to, and while its disk
+// is nearly full (disk.go).
 
 // Why an agent is draining, as the control plane and `mcc check` are told.
 const (
 	DrainUpgrade = "upgrade" // a newer version is installed and waits for the agent to be idle
 	DrainOwner   = "owner"   // the host's owner asked, with `mcc drain`
+	DrainDisk    = "disk"    // a volume it keeps VMs or caches on is nearly full
 )
 
 // Drain stops the agent taking new work. A reason already there is kept: an upgrade that is
@@ -59,7 +61,8 @@ func (a *Agent) Resume(reason string) {
 }
 
 // Draining is why the agent is draining, or "" if it is not. An upgrade is named first: it
-// is the one that ends by itself.
+// is the one that ends by itself. A full disk comes before the owner's word, as the one that
+// needs something done about it.
 func (a *Agent) Draining() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -70,6 +73,8 @@ func (a *Agent) drainingLocked() string {
 	switch {
 	case a.draining[DrainUpgrade]:
 		return DrainUpgrade
+	case a.draining[DrainDisk]:
+		return DrainDisk
 	case a.draining[DrainOwner]:
 		return DrainOwner
 	}

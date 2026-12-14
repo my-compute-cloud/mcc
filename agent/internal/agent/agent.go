@@ -98,6 +98,12 @@ type Options struct {
 	// the one its owner put job caches in, for saying how full those volumes are. Empty says
 	// nothing of that volume.
 	DataDir, CacheDir string
+	// DiskCheckEvery is how often the agent looks at how full the volumes of DataDir, CacheDir
+	// and SlotDir are; zero is diskCheckEvery. See disk.go.
+	DiskCheckEvery time.Duration
+	// GuestDiskCheckEvery is how often the agent checks that a VM running work can still write
+	// to its disk; zero is guestDiskCheckEvery. See guestdisk.go.
+	GuestDiskCheckEvery time.Duration
 	// TaskOutput keeps what tasks print. Nil keeps nothing.
 	TaskOutput *tasklog.Store
 	// OutputAddress and OutputPin are where callers on other machines read a task's output
@@ -132,6 +138,9 @@ type assignment struct {
 	cancel   context.CancelFunc
 	// stopReason is set when the control plane asked us to stop.
 	stopReason string
+	// fault is why its machine can no longer do its work, once the agent has seen that it
+	// cannot (guestdisk.go). It ends the work as failed.
+	fault string
 	// reported is false while a terminal state has not reached the control plane yet.
 	reported bool
 	// tl is how long each stage of its start took.
@@ -275,6 +284,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	a.mu.Unlock()
 	a.cleanupLeftovers(ctx)
 	go a.refreshLoop(ctx)
+	go a.diskLoop(ctx)
 	if a.warm != nil {
 		go a.warmLoop(ctx)
 	}

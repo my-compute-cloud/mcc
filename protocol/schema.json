@@ -169,7 +169,7 @@
         "host_slots_free": { "type": "integer" },
         "tasks": { "type": "array", "items": { "$ref": "#/$defs/TaskCapacity" }, "description": "Tasks this host's owner has declared. Absent if none" },
         "scripts": { "type": "boolean", "description": "True if this host's owner lets free-form scripts run in its VMs. Absent or false otherwise" },
-        "draining": { "type": "string", "description": "Why this host takes no new work although it could: \"upgrade\" while a newer agent waits for it to be idle, \"owner\" when its owner asked. Absent or empty otherwise" },
+        "draining": { "type": "string", "description": "Why this host takes no new work although it could: \"upgrade\" while a newer agent waits for it to be idle, \"owner\" when its owner asked, \"disk\" while a volume it keeps VMs or caches on is nearly full. Absent or empty otherwise" },
         "output_address": { "type": "string", "description": "host:port where this host gives a task's output to a caller that shows the task's secret. Absent unless its owner turned that on" },
         "output_key": { "type": "string", "description": "The public key of the host's output listener: base64 of its SubjectPublicKeyInfo. Present whenever the host keeps task output, whether or not it listens; a caller reading through the relay agrees an encryption key with it" },
         "output_kem_key": { "type": "string", "description": "The host's ML-KEM-768 encapsulation key, base64, made from its output key. Present with output_key; a caller reading through the relay encapsulates a second secret to it, so that the stream is sealed under a post-quantum key exchange as well as P-256" },

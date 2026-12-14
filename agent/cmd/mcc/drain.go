@@ -149,6 +149,8 @@ func drain(verb string, args []string) error {
 	switch {
 	case verb == "resume" && act.Draining == agent.DrainUpgrade:
 		fmt.Println("This host is still draining, because a newer agent is installed and waits for it to be idle.")
+	case verb == "resume" && act.Draining == agent.DrainDisk:
+		fmt.Println("This host still takes no new work, because its disk is nearly full. It takes work again by itself once it has room.")
 	case verb == "resume":
 		fmt.Println("This host takes work again.")
 	case act.Idle:

@@ -228,6 +228,9 @@ func inspect(ctx context.Context, dir string) *report {
 				case agent.DrainUpgrade:
 					r.warn("draining_for_upgrade", fmt.Sprintf("A newer agent is installed. This one takes no new work and switches to it once idle; %s.", describeWork(act)),
 						"Nothing to do: it switches by itself. upgrade_wait_minutes in the policy limits how long work may hold it back.")
+				case agent.DrainDisk:
+					r.bad("draining_for_disk", fmt.Sprintf("A volume the agent keeps VMs or caches on is nearly full, so it takes no new work; %s.", describeWork(act)),
+						"Free space on it. The agent takes work again by itself once it has resume_free_disk; its log names the volume.")
 				case agent.DrainOwner:
 					r.warn("draining", fmt.Sprintf("This host was told to drain, so it takes no new work; %s.", describeWork(act)), "`mcc resume` lets it take work again.")
 				default:

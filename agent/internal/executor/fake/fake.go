@@ -49,6 +49,10 @@ type Fake struct {
 	Version string
 	// StartDelay is how long Start takes, as a boot does.
 	StartDelay time.Duration
+	// Answer, when set, is asked first by Exec. If it handles the command, Exec prints what it
+	// says and returns its exit code, and records nothing: it stands for the agent's own checks
+	// of a guest, beside the work the guest runs.
+	Answer func(h executor.Handle, script string) (output string, code int, handled bool)
 	// During is called in Exec, as what runs in the machine would do its work.
 	During func(h executor.Handle, script string)
 	// Using is what every running machine says it uses (executor.Metered).
@@ -128,6 +132,17 @@ func (f *Fake) Start(ctx context.Context, id string, image protocol.ImageSpec, o
 }
 
 func (f *Fake) Exec(ctx context.Context, h executor.Handle, c executor.Command) (int, error) {
+	f.mu.Lock()
+	answer := f.Answer
+	f.mu.Unlock()
+	if answer != nil {
+		if said, code, ok := answer(h, c.Script); ok {
+			if c.Output != nil {
+				fmt.Fprint(c.Output, said)
+			}
+			return code, nil
+		}
+	}
 	f.mu.Lock()
 	f.Scripts[h.AssignmentID] = c.Script
 	f.commands[h.AssignmentID] = append(f.commands[h.AssignmentID], c.Script)
