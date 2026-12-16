@@ -353,6 +353,14 @@ func run(args []string) error {
 				root = filepath.Join(root, "clouds", e.Name)
 			}
 			jc := cache.New(root, policy.CacheScope, policy.CacheMaxGB, log)
+			r := policy.Retention
+			jc.Retention = cache.Retention{
+				CargoUnusedFor:        r.CargoUnusedFor(),
+				CargoMinStale:         r.CargoMinStale(),
+				SccacheUnusedFor:      r.SccacheUnusedFor(),
+				ActionsCacheUnusedFor: r.ActionsCacheUnusedFor(),
+				NixUnusedFor:          r.NixUnusedFor(),
+			}
 			go jc.Prune()
 			c.Cache = jc
 		}

@@ -149,3 +149,44 @@ type LateShares interface {
 type BaseVersions interface {
 	BaseVersion(ctx context.Context, image protocol.ImageSpec) string
 }
+
+// Retainer is an executor that can delete the VMs it no longer needs: a job's VM whose work
+// has ended, and what it made VMs from that nothing uses any more. See the agent's retention.go.
+type Retainer interface {
+	RetainVMs(ctx context.Context, r VMRetention) ([]VMReport, error)
+}
+
+// VMRetention says what a pass over an executor's VMs must keep.
+type VMRetention struct {
+	// Held says whether work has, or is about to have, the VM it was started under this id (as
+	// Start was given it): such a VM is kept whatever state it is in. It is asked at the moment
+	// of deciding, after the VM was seen, so that work which started meanwhile is not missed.
+	Held func(id string) bool
+	// Images are those any cloud names now, whose bases are kept. Nil when a cloud has not yet
+	// said which it names: then no base is deleted.
+	Images []protocol.ImageSpec
+	// BaseUnusedFor is how long a base of no image in Images is kept after a VM was last
+	// cloned from it; zero keeps it for good.
+	BaseUnusedFor time.Duration
+	// OwnerVMs are patterns of VMs the executor did not make that the owner lets it delete once
+	// they have been stopped and unused for OwnerVMUnusedFor.
+	OwnerVMs         []string
+	OwnerVMUnusedFor time.Duration
+	Now              time.Time
+}
+
+// VMReport is one VM as a pass found it, and what became of it.
+type VMReport struct {
+	Name string `json:"name"`
+	// Kind is "job" (a VM made for work), "base" (one jobs' VMs are cloned from), "owner" (one
+	// of the owner's that the policy lets the agent delete) or "other".
+	Kind string `json:"kind"`
+	// SizeGB is what it takes on the disk, and DiskGB how large its disk may grow.
+	SizeGB   int        `json:"size_gb"`
+	DiskGB   int        `json:"disk_gb"`
+	LastUsed *time.Time `json:"last_used,omitempty"`
+	Running  bool       `json:"running"`
+	Removed  bool       `json:"removed"`
+	// Reason says why it was removed or kept.
+	Reason string `json:"reason"`
+}

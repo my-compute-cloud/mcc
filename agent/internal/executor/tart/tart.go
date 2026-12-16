@@ -195,6 +195,12 @@ type vmInfo struct {
 	Name    string `json:"Name"`
 	Source  string `json:"Source"`
 	Running bool   `json:"Running"`
+	// Size is what the VM takes on the disk and Disk how large its disk may grow, in GB.
+	Size int `json:"Size"`
+	Disk int `json:"Disk"`
+	// Accessed is when the VM was last used: booted, or cloned from. Zero from a Tart that
+	// does not say.
+	Accessed time.Time `json:"Accessed"`
 }
 
 func (t *Tart) list(ctx context.Context) ([]vmInfo, error) {
@@ -686,9 +692,17 @@ func (t *Tart) Stop(ctx context.Context, h executor.Handle) error {
 		return nil
 	}
 	t.halt(ctx, h.Name, 15)
-	if t.exists(ctx, h.Name) {
-		if _, err := t.run(ctx, "delete", h.Name); err != nil {
-			return err
+	// The record goes only once the VM is known to be gone. A list that failed says nothing of
+	// it, and with the record gone the VM would be no one's to delete, for good.
+	vms, err := t.list(ctx)
+	if err != nil {
+		return err
+	}
+	for _, v := range vms {
+		if v.Name == h.Name {
+			if _, err := t.run(ctx, "delete", h.Name); err != nil {
+				return err
+			}
 		}
 	}
 	t.forget(h.Name)

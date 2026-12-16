@@ -35,6 +35,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/my-compute-cloud/mcc/agent/internal/cache"
 	"github.com/my-compute-cloud/mcc/agent/internal/executor"
 	"github.com/my-compute-cloud/mcc/agent/internal/protocol"
 )
@@ -123,6 +124,10 @@ type warmPool struct {
 	// failed is when a spec last failed to boot, so that a broken image is not booted again
 	// and again.
 	failed map[string]time.Time
+	// held are the slots, by name, of VMs that are booting, waiting or doing a job, from just
+	// before the slot is made until it is gone: what retention may not delete (retention.go).
+	// A slot is named by the id its VM was started under.
+	held map[string]bool
 }
 
 // warmRetry is how long a spec that failed to boot is left before it is tried again.
@@ -130,13 +135,33 @@ const warmRetry = 5 * time.Minute
 
 func newWarmPool(a *Agent, root string) *warmPool {
 	// Slots a stopped agent left behind; their VMs are deleted by cleanupLeftovers.
-	_ = os.RemoveAll(root)
-	return &warmPool{a: a, log: a.log, root: root, stoppingOn: map[string]int{}, failed: map[string]time.Time{}}
+	if err := cache.RemoveAll(root); err != nil {
+		a.log.Warn("deleting slots left from a previous run failed", "dir", root, "err", err)
+	}
+	return &warmPool{a: a, log: a.log, root: root, stoppingOn: map[string]int{}, failed: map[string]time.Time{}, held: map[string]bool{}}
+}
+
+// hold marks a slot as one a VM has or is about to have.
+func (w *warmPool) hold(slot string) {
+	w.mu.Lock()
+	w.held[filepath.Base(slot)] = true
+	w.mu.Unlock()
+}
+
+// removeSlot deletes a slot whose VM is gone, and lets go of it.
+func (w *warmPool) removeSlot(slot string) {
+	if err := cache.RemoveAll(slot); err != nil {
+		w.log.Warn("deleting a VM's slot failed", "slot", slot, "err", err)
+	}
+	w.mu.Lock()
+	delete(w.held, filepath.Base(slot))
+	w.mu.Unlock()
 }
 
 // start boots a VM of a spec with an empty slot, under the given id. The caller stops it and
 // removes the slot.
 func (w *warmPool) start(ctx context.Context, spec vmSpec, id, slot string) (executor.Handle, error) {
+	w.hold(slot)
 	if err := os.MkdirAll(w.root, 0o700); err != nil {
 		return executor.Handle{}, err
 	}
@@ -167,7 +192,7 @@ func (w *warmPool) discard(h executor.Handle, slot string) {
 		}
 	}
 	if slot != "" {
-		_ = os.RemoveAll(slot)
+		w.removeSlot(slot)
 	}
 }
 
@@ -556,7 +581,7 @@ func (c *cloud) executeInSlot(ctx context.Context, as *assignment, m protocol.St
 			giveBack()
 			go c.o.Cache.Prune()
 		}
-		_ = os.RemoveAll(slot)
+		w.removeSlot(slot)
 	}()
 
 	if c.o.Cache != nil {

@@ -131,3 +131,32 @@ func TestNothingIsWrittenIntoACacheThroughALink(t *testing.T) {
 		t.Fatal("a file went through a link out of the cache")
 	}
 }
+
+// A build that finds a crate up to date reads it and writes nothing. The read must reach the
+// cache, or retention would take a crate every build uses for one no build has used.
+func TestALentCacheKeepsWhenTheJobLastReadAFile(t *testing.T) {
+	root := t.TempDir()
+	m := New(root, "", 0, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	unit := filepath.Join(root, "data", "github.com+acme+one")
+	old := time.Now().Add(-30 * 24 * time.Hour).Truncate(time.Second)
+	crate := filepath.Join("cargo-target", "darwin-arm64", "debug", "deps", "libserde-0123456789abcdef.rlib")
+	write(t, filepath.Join(unit, crate), "rlib", old)
+	into := filepath.Join(root, "slots", "vm", "cache")
+	_ = os.MkdirAll(filepath.Dir(into), 0o755)
+	giveBack, err := m.Lend("https://github.com/acme/one", into)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := time.Now().Truncate(time.Second)
+	if err := os.Chtimes(filepath.Join(into, crate), read, old); err != nil {
+		t.Fatal(err)
+	}
+	giveBack()
+	st, err := os.Stat(filepath.Join(unit, crate))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.ModTime().Equal(old) || !accessed(st).Equal(read) {
+		t.Errorf("written %v (want %v), read %v (want %v)", st.ModTime(), old, accessed(st), read)
+	}
+}

@@ -341,6 +341,7 @@ ignored the report would only be refused.
 | `cache_dir` | none | Host directory where jobs keep downloads between runs; see below |
 | `cache_scope` | `runner` | Who shares a cache: `runner` or `host` |
 | `cache_max_gb` | no limit | Above this, the least recently used caches are deleted |
+| `retention` | see [Retention](#retention) | How long what work leaves on the host (build output in caches, slots, VMs) is kept once nothing uses it |
 | `min_free_disk` | `5%` | Free space, as a share of the volume or a size such as `"50GB"`, below which the host takes no new work; see [When the disk is nearly full](#when-the-disk-is-nearly-full) |
 | `resume_free_disk` | 1.5 × `min_free_disk` | Free space at which it takes work again |
 | `share_nix_store` | `false` | Share this host's Nix store with each job's VM, read-only; see [Nix](#nix) |
@@ -574,8 +575,9 @@ may be running with its own copy. Two jobs at once no longer see what the other 
 has ended.
 
 Caches are plain directories under `cache_dir/data`; deleting one only costs the next job its
-downloads. With `cache_max_gb`, the agent deletes whole caches, least recently used first, when
-the total passes the limit, and never one a running job or task is using.
+downloads. Between jobs the agent trims what builds left in each by when it was last used (see
+[Retention](#retention)). With `cache_max_gb`, it also deletes whole caches, least recently used
+first, when the total passes the limit, and never one a running job or task is using.
 
 ### Rust
 
@@ -620,9 +622,9 @@ both because neither is right for every build:
   ```
 
   The directory is per system and architecture, because what cargo builds for the machine it
-  runs on has the same name on a Linux guest as on a Mac. A target directory only grows.
-  Nothing trims it but `cache_max_gb`, which deletes a repository's whole cache when it is the
-  least recently used, so set that with a Rust build's tens of gigabytes in mind.
+  runs on has the same name on a Linux guest as on a Mac. Cargo never deletes what it built
+  before, so the agent does: a crate no build has used for 7 days goes once a cache has 1 GB
+  of such crates (see [Retention](#retention)).
 - *sccache's local disk.* It keeps each crate's compiled output by what went into it, so it
   also covers the crates of a new checkout, and a build's output stays in `target/`. It only
   works with incremental compilation off (`CARGO_INCREMENTAL=0`), and sccache's documentation
@@ -694,8 +696,9 @@ What to know:
   do not get the variables and check out as before.
 - **The store only grows.** Each job that downloaded something adds a pack file. Nothing
   trims the store but `cache_max_gb`, which deletes a repository's whole cache when it is the
-  least recently used. On a Mac, deleting packs from inside a job would not help: what a job
-  deletes in its clone of the cache is not deleted from the cache.
+  least recently used. Retention leaves it whole: a checkout a task keeps between runs borrows
+  objects from it and would be broken without them. On a Mac, deleting packs from inside a job
+  would not help: what a job deletes in its clone of the cache is not deleted from the cache.
 - **The first job** downloads as before, and the time to copy its objects into the store comes
   after it, while its VM still holds a slot: a few seconds for a few hundred megabytes.
 - Two jobs at once on a Mac do not see what the other adds until it has ended, as for every
@@ -740,7 +743,9 @@ What to know:
   on this host saved, and the 10 GB limit of a repository's cache on GitHub does not apply
   here. `cache_max_gb` does, for the whole of a repository's cache.
 - **What a job saves on a Mac** reaches the cache when it ends, as for every other part of the
-  cache, and what the server removes in a job's clone is not removed from the cache.
+  cache, and what the server removes in a job's clone is not removed from the cache. The agent
+  removes it instead, between jobs, by the same rule: an entry no job has read for 7 days (see
+  [Retention](#retention)).
 - **Docker's `type=gha` cache** stays on GitHub's. BuildKit runs in a container of its own,
   where the server's address, 127.0.0.1, is not the VM, so the `docker/*` actions are given
   GitHub's address as before.
@@ -1327,6 +1332,105 @@ The pin reaches a caller through the control plane, so a caller who takes it fro
 trusting the control plane to pass on the right one: a control plane that lied about the
 address and the pin could collect the secret. A caller who would rather not rely on that
 gets the pin from you instead. `mcc pin` prints the address and the pin on the host.
+
+## Retention
+
+What work leaves on the host and nothing uses any more is deleted, so that the agent's share of
+the disk does not only grow. Every 6 hours, and 10 minutes after the agent starts, it makes one
+pass:
+
+| What | Deleted when | Policy (`retention.…`) |
+|---|---|---|
+| A crate cargo built into a cache's `cargo-target` | No build has read or written it for 7 days, once the cache has at least 1 GB of such crates. What builds used lately stays, however large. | `cargo_unused_days`: 7, `cargo_min_stale_gb`: 1 |
+| A file of a cache's sccache store | Unused for 14 days | `sccache_unused_days`: 14 |
+| An entry of a cache's [Actions cache](#github-actions-cache) | Unread for 7 days, as GitHub's; an unfinished upload after a day | `actions_cache_unused_days`: 7 |
+| A path of a cache's [Nix](#nix) binary cache | Unused for 14 days; also whenever a cache's last job lets go of it | `nix_unused_days`: 14 |
+| A whole cache | The caches together are over `cache_max_gb`, least recently used first | `cache_max_gb` |
+| A [slot](#warm-vms) | No VM has it: its VM is gone and the slot could not be deleted then | always |
+| A job's VM (`mcc-<id>`, `mcc-warm-<id>`) | Its work has ended and it is not running: its deletion failed when the work ended | always |
+| A base (`mcc-base-…`) | No image a cloud names needs it (the image is gone, or the host's Xcode changed), and no VM was cloned from it for 14 days | `base_unused_days`: 14 |
+| One of your own VMs | You list its name, and it is stopped and unused for 21 days | `owner_vms`: none, `owner_vm_unused_days`: 21 |
+
+`every_hours` (6) sets how often. A negative number keeps that kind of thing for good, and
+`"every_hours": -1` turns passes off. For example, to have the agent also delete VMs you built
+images from, once you have not used one for a month:
+
+```json
+"retention": {
+  "owner_vms": ["mcc-image-*"],
+  "owner_vm_unused_days": 30
+}
+```
+
+What it never deletes:
+
+- **What work holds.** A cache is trimmed only while the agent holds it: no job or task has it,
+  and one that arrives meanwhile waits for the trim to end. A cache in use is trimmed as soon
+  as its last job lets go. A target directory a build holds the lock of (`<dir>.lock`, as a
+  task run on the host may take it while it builds in `darwin-arm64-2`) is left alone.
+- **A running VM**, a VM of work that has not ended, or a warm VM.
+- **What you made**, unless `owner_vms` names it. A VM named like a job's VM (`mcc-<uuid>`)
+  that the agent has no record of making is reported, not deleted: delete it with
+  `tart delete` if it is one.
+- **A cache's git object store**, which a checkout a task kept may borrow from, and cargo's and
+  other tools' downloads, which grow slowly. `cache_max_gb` still bounds them.
+
+A crate is used when a build reads or writes any of its files. On a Mac a job works in a clone
+of its cache, and when it ends the time it last read each file is carried back with what it
+wrote, so a crate every build finds up to date is not mistaken for one no build uses. Deleting
+a crate only costs the next build that wants it a rebuild of that crate.
+
+### The retention report
+
+Each pass writes what it removed and what it left, with sizes and when each thing was last
+used, to `latest.json` in `~/Library/Logs/mcc/retention` on a Mac (on Linux,
+`$XDG_STATE_HOME/mcc/retention`, by default `~/.local/state/mcc/retention`), or in
+`retention.report_dir`. The reports of the last 28 passes are kept beside it as
+`retention-<UTC time>.json`.
+
+```json
+{
+  "version": 1,
+  "host": "studio.local",
+  "agent_version": "…",
+  "started": "2026-12-16T18:00:00Z",
+  "finished": "2026-12-16T18:00:41Z",
+  "policy": { "every_hours": 6, "cargo_unused_days": 7, "cargo_min_stale_bytes": 1000000000, "…": "…" },
+  "freed": { "cache_bytes": 21474836480, "slot_bytes": 11534336, "vm_gb": 25 },
+  "caches": [{
+    "cloud": "default",
+    "root": "/Users/you/Library/Caches/mcc-jobs",
+    "size_bytes": 140000000000,
+    "units": [{
+      "unit": "github.com+you+game",
+      "last_used": "2026-12-16T17:40:00Z",
+      "idle_days": 0,
+      "size_bytes": 102000000000,
+      "parts": [
+        { "part": "cargo-target/darwin-arm64", "size_bytes": 57000000000,
+          "oldest_use": "…", "newest_use": "…",
+          "rule": "units of a build unused for 7 days, once 1 GB of them are",
+          "removed_items": 412, "removed_bytes": 21000000000,
+          "removed_oldest_use": "…", "removed_newest_use": "…" },
+        { "part": "git", "size_bytes": 27000000000, "oldest_use": "…", "newest_use": "…" }
+      ]
+    }],
+    "trimmed_since_last_pass": []
+  }],
+  "slots": { "dir": "…/mcc-jobs/slots", "removed": [{ "name": "…", "bytes": 11534336, "age_hours": 120, "reason": "no VM has it" }], "kept": [] },
+  "vms": [
+    { "name": "mcc-f33a…", "kind": "job", "size_gb": 25, "disk_gb": 97, "last_used": "…", "running": false, "removed": true, "reason": "its work has ended" },
+    { "name": "mcc-image-tahoe", "kind": "other", "size_gb": 41, "disk_gb": 80, "last_used": "…", "running": false, "removed": false, "reason": "not the agent's" }
+  ],
+  "errors": []
+}
+```
+
+A unit a job held during the pass has `"held_by_job": true` and only its sizes; once trimmed,
+it is in the next report's `trimmed_since_last_pass`. A part with `stale_bytes_left` had
+things past their time that were kept, and `note` says why: under the 1 GB minimum, or a build
+held its lock. Sizes are bytes, but a VM's, which Tart gives in gigabytes; `size_gb` is what
+the VM takes on the disk and `disk_gb` how large its disk may grow.
 
 ## Network isolation
 

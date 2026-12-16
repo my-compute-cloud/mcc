@@ -104,6 +104,9 @@ type Options struct {
 	// GuestDiskCheckEvery is how often the agent checks that a VM running work can still write
 	// to its disk; zero is guestDiskCheckEvery. See guestdisk.go.
 	GuestDiskCheckEvery time.Duration
+	// RetentionFirstAfter is how long after it starts the agent first deletes what nothing
+	// uses any more; zero is retentionFirstAfter. See retention.go.
+	RetentionFirstAfter time.Duration
 	// TaskOutput keeps what tasks print. Nil keeps nothing.
 	TaskOutput *tasklog.Store
 	// OutputAddress and OutputPin are where callers on other machines read a task's output
@@ -199,6 +202,7 @@ type cloud struct {
 	pooled      map[string]bool               // image name -> a pool of this host is set to it
 	warm        map[string]int                // image name -> this host's share of its warm VMs
 	ready       map[string]bool               // image name -> prepared
+	configured  bool                          // the control plane has said which images it names
 	conn        *websocket.Conn
 	connCtx     context.Context
 	streams     streams
@@ -285,6 +289,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	a.cleanupLeftovers(ctx)
 	go a.refreshLoop(ctx)
 	go a.diskLoop(ctx)
+	go a.retentionLoop(ctx)
 	if a.warm != nil {
 		go a.warmLoop(ctx)
 	}
@@ -840,6 +845,7 @@ func (c *cloud) sendCapacity() {
 func (c *cloud) applyConfig(ctx context.Context, pools []protocol.PoolConfig, images []protocol.ImageSpec) {
 	c.mu.Lock()
 	c.images = map[string]protocol.ImageSpec{}
+	c.configured = true
 	c.warm = map[string]int{}
 	for _, img := range images {
 		c.images[img.Name] = img

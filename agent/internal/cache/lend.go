@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // Lend gives a job a copy of its cache at into, which must not exist yet, instead of the
@@ -33,14 +34,18 @@ func (m *Manager) Lend(githubURL, into string) (func(), error) {
 		} else if n > 0 {
 			m.Log.Debug("kept what a job added to its cache", "files", n)
 		}
-		_ = os.RemoveAll(into)
+		if err := RemoveAll(into); err != nil {
+			m.Log.Warn("deleting a job's copy of its cache failed", "err", err)
+		}
 		release()
 	}, nil
 }
 
 // merge moves into dst each file of src that dst lacks, and each that is newer in src than
 // in dst: one the job changed, or only touched, which is how a job marks a path in a Nix cache
-// as used. It says how many files it moved.
+// as used. It says how many files it moved. A file the job only read keeps its time of last
+// reading, so that the cache's retention (retention.go) knows it is still used: a build that
+// finds a compiled crate up to date reads it and writes nothing.
 //
 // What a job deleted is not deleted from dst: two jobs of a repository may run at once, each
 // with its own copy, and what one of them no longer needed the other may have read. The caches
@@ -97,7 +102,10 @@ func merge(src, dst string) (int, error) {
 		case haveErr != nil || !have.Mode().IsRegular():
 			return nil
 		case !info.ModTime().After(have.ModTime()):
-			// As it was cloned: not touched.
+			// As it was cloned, or only read.
+			if read := accessed(info); read.After(accessed(have).Add(time.Hour)) {
+				_ = os.Chtimes(target, read, have.ModTime())
+			}
 			return nil
 		}
 		// New, changed, or only marked as used: in each case the job's copy is the one to

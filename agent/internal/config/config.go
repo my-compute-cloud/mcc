@@ -133,7 +133,7 @@ type Policy struct {
 	// organization that runners register with its own; "host" gives every job the same one.
 	CacheScope string `json:"cache_scope"`
 	// CacheMaxGB is the size above which the least recently used caches are deleted. Zero
-	// means no limit.
+	// means no limit. Within each cache, what builds left is trimmed by age (Retention).
 	CacheMaxGB int `json:"cache_max_gb"`
 	// MinFreeDisk is the free space below which the host takes no new work, on any volume it
 	// keeps VMs, warm VMs' slots or job caches on: a percentage of that volume ("5%") or a size
@@ -181,6 +181,9 @@ type Policy struct {
 	UpgradeWaitMinutes *int `json:"upgrade_wait_minutes,omitempty"`
 	// TaskOutput is how much of what tasks print is kept on this host, and for how long.
 	TaskOutput TaskOutput `json:"task_output"`
+	// Retention is how long what work leaves on the host is kept once nothing uses it
+	// (retention.go).
+	Retention Retention `json:"retention"`
 }
 
 // TaskOutput limits the output kept of tasks. Zero values mean the defaults.
@@ -613,6 +616,9 @@ func (p Policy) Validate() error {
 		return err
 	}
 	if err := p.TaskOutput.validate(); err != nil {
+		return err
+	}
+	if err := p.Retention.validate(); err != nil {
 		return err
 	}
 	for _, k := range p.Workloads() {

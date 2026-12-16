@@ -32,7 +32,13 @@ case "$1" in
   get) echo '{"Disk":50,"CPU":4,"Memory":8192,"OS":"darwin"}' ;;
   fqn) echo "$2@sha256:$(cat "` + dir + `/digest" 2>/dev/null)" ;;
   list)
-    printf '['; sep=''; while read -r n; do [ -n "$n" ] && printf '%s{"Name":"%s","Source":"local","Running":false}' "$sep" "$n" && sep=','; done < "$VMS"; printf ']\n' ;;
+    [ -e "` + dir + `/list-fails" ] && { echo "tart is busy" >&2; exit 1; }
+    printf '['; sep=''; while read -r n; do
+      [ -n "$n" ] || continue
+      run=false; [ -e "` + dir + `/running/$n" ] && run=true
+      acc=$(cat "` + dir + `/accessed/$n" 2>/dev/null)
+      printf '%s{"Name":"%s","Source":"local","Running":%s,"Size":7,"Disk":50%s}' "$sep" "$n" "$run" "${acc:+,\"Accessed\":\"$acc\"}"; sep=','
+    done < "$VMS"; printf ']\n' ;;
   clone) echo "$3" >> "$VMS" ;;
   delete) grep -vx "$2" "$VMS" > "$VMS.tmp"; mv "$VMS.tmp" "$VMS" ;;
   rename) grep -vx "$2" "$VMS" > "$VMS.tmp"; echo "$3" >> "$VMS.tmp"; mv "$VMS.tmp" "$VMS" ;;

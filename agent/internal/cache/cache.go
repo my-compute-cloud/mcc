@@ -9,6 +9,8 @@
 //
 //	data/<unit>/   what jobs see; one unit per scope
 //	index.json     when each unit was last used; kept outside data so jobs cannot change it
+//
+// What is in a unit is trimmed between jobs by when it was last used (retention.go).
 package cache
 
 import (
@@ -41,18 +43,30 @@ type Manager struct {
 	Scope string
 	// MaxBytes is the size above which unused units are deleted. Zero means no limit.
 	MaxBytes int64
-	Log      *slog.Logger
-	Now      func() time.Time
+	// Retention is what is trimmed from a unit between jobs (retention.go).
+	Retention Retention
+	Log       *slog.Logger
+	Now       func() time.Time
 
 	mu    sync.Mutex
+	cond  *sync.Cond
 	inUse map[string]int
+	// trimming are units being trimmed: no job can take one until it is done.
+	trimming map[string]bool
+	// pending are units a pass found in use, to trim when their last job lets go, and late
+	// the reports of those trimmed so, for the next pass to give.
+	pending map[string]bool
+	late    []UnitReport
 }
 
 func New(root, scope string, maxGB int, log *slog.Logger) *Manager {
 	if scope == "" {
 		scope = ScopeRunner
 	}
-	return &Manager{Root: root, Scope: scope, MaxBytes: int64(maxGB) << 30, Log: log, Now: time.Now, inUse: map[string]int{}}
+	m := &Manager{Root: root, Scope: scope, MaxBytes: int64(maxGB) << 30, Retention: DefaultRetention(), Log: log, Now: time.Now,
+		inUse: map[string]int{}, trimming: map[string]bool{}, pending: map[string]bool{}}
+	m.cond = sync.NewCond(&m.mu)
+	return m
 }
 
 var segment = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
@@ -118,6 +132,10 @@ func (m *Manager) acquire(unit string) (string, func(), error) {
 		return "", nil, err
 	}
 	m.mu.Lock()
+	// A unit being trimmed is the trim's until it is done: a job never finds half of it.
+	for m.trimming[unit] {
+		m.cond.Wait()
+	}
 	m.inUse[unit]++
 	index := m.readIndex()
 	index[unit] = m.Now()
@@ -128,14 +146,20 @@ func (m *Manager) acquire(unit string) (string, func(), error) {
 	release := func() {
 		once.Do(func() {
 			m.mu.Lock()
-			idle := false
+			idle, late := false, false
 			if m.inUse[unit]--; m.inUse[unit] <= 0 {
 				delete(m.inUse, unit)
 				idle = true
+				late = m.pending[unit]
+				delete(m.pending, unit)
 			}
 			m.mu.Unlock()
-			if idle {
-				if n, freed := TrimNix(dir, m.Now().Add(-NixUnusedFor)); n > 0 {
+			switch {
+			case late:
+				// A pass found it in use: it is trimmed now, the whole of it.
+				go m.trimLate(unit)
+			case idle && m.Retention.NixUnusedFor > 0:
+				if n, freed := TrimNix(dir, m.Now().Add(-m.Retention.NixUnusedFor)); n > 0 {
 					m.Log.Info("deleted Nix paths no job has used lately", "cache", unit, "paths", n, "freed_mb", freed>>20)
 				}
 			}
@@ -238,6 +262,21 @@ func (m *Manager) Prune() {
 		m.Log.Warn("reading the cache directory failed", "err", err)
 		return
 	}
+	sizes := map[string]int64{}
+	for _, e := range entries {
+		if e.IsDir() {
+			sizes[e.Name()] = size(filepath.Join(m.Root, "data", e.Name()))
+		}
+	}
+	m.prune(sizes)
+}
+
+// prune is Prune with each unit's size already known, and says which units it deleted.
+func (m *Manager) prune(sizes map[string]int64) map[string]bool {
+	deleted := map[string]bool{}
+	if m.MaxBytes <= 0 {
+		return deleted
+	}
 	type unit struct {
 		name string
 		size int64
@@ -248,38 +287,38 @@ func (m *Manager) Prune() {
 	m.mu.Unlock()
 	var units []unit
 	var total int64
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
-		u := unit{name: e.Name(), size: size(filepath.Join(m.Root, "data", e.Name())), used: index[e.Name()]}
-		units = append(units, u)
-		total += u.size
+	for name, n := range sizes {
+		units = append(units, unit{name: name, size: n, used: index[name]})
+		total += n
 	}
 	if total <= m.MaxBytes {
-		return
+		return deleted
 	}
 	sort.Slice(units, func(i, j int) bool { return units[i].used.Before(units[j].used) })
 	for _, u := range units {
 		if total <= m.MaxBytes {
 			break
 		}
-		m.mu.Lock()
-		busy := m.inUse[u.name] > 0
-		m.mu.Unlock()
-		if busy {
+		// Held while it is deleted, so that no job takes it half deleted.
+		if !m.hold(u.name) {
 			continue
 		}
-		if err := os.RemoveAll(filepath.Join(m.Root, "data", u.name)); err != nil {
+		err := RemoveAll(filepath.Join(m.Root, "data", u.name))
+		if err == nil {
+			m.mu.Lock()
+			index := m.readIndex()
+			delete(index, u.name)
+			m.writeIndex(index)
+			m.mu.Unlock()
+		}
+		m.letGo(u.name)
+		if err != nil {
 			m.Log.Warn("deleting a cache failed", "cache", u.name, "err", err)
 			continue
 		}
 		total -= u.size
-		m.mu.Lock()
-		index := m.readIndex()
-		delete(index, u.name)
-		m.writeIndex(index)
-		m.mu.Unlock()
+		deleted[u.name] = true
 		m.Log.Info("deleted a cache to stay within cache_max_gb", "cache", u.name, "freed_mb", u.size>>20)
 	}
+	return deleted
 }
