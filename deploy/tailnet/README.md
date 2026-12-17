@@ -7,7 +7,7 @@ only the broker's token, never headscale's API key (https://mycompute.cloud/docs
 | Port | What | Who reaches it |
 |---|---|---|
 | 8080 | headscale | Tailscale clients: your laptop and your hosts |
-| 8090 (`$PORT`) | the broker | the control plane, over HTTPS |
+| 8090 (`BROKER_LISTEN`) | the broker | the control plane, over HTTPS |
 
 On first boot `start.sh` loads `policy.hujson` into headscale (policy mode `database`) and makes
 the API key the broker uses, kept in `/var/lib/headscale/broker-api-key`. Keep
@@ -32,7 +32,7 @@ docker build -f deploy/tailnet/Dockerfile .   # or let Railway build it, from th
    `RAILWAY_DOCKERFILE_PATH=deploy/tailnet/Dockerfile`, a volume at `/var/lib/headscale`.
 2. Networking: a **TCP proxy** to port 8080 for clients, because Railway's HTTP edge drops the
    `Upgrade: tailscale-control-protocol` header, and the normal HTTPS domain on port 8090 for
-   the broker.
+   the broker (`railway domain --port 8090`; Railway sets `$PORT` to 8080, which the image ignores).
 3. Variables: `BROKER_TOKEN`, `HEADSCALE_BASE_DOMAIN`, and
    `HEADSCALE_SERVER_URL=http://${{RAILWAY_TCP_PROXY_DOMAIN}}:${{RAILWAY_TCP_PROXY_PORT}}`.
    Plain http is fine: the control channel is Noise-encrypted end to end.

@@ -26,6 +26,7 @@ COPY deploy/tailnet/config.template.yaml deploy/tailnet/policy.hujson /etc/heads
 COPY deploy/tailnet/start.sh /usr/local/bin/start.sh
 # headscale: tailscale clients (Railway: a TCP proxy). The broker: the control plane (HTTPS).
 EXPOSE 8080 8090
-ENV PORT=8090
-VOLUME /var/lib/headscale
+# Not $PORT: a platform that sets it (Railway does, to 8080) would put the broker on headscale's port.
+ENV BROKER_LISTEN=:8090
+# Keep /var/lib/headscale on a volume (docker run -v, or a Railway volume: Railway refuses VOLUME).
 CMD ["/usr/local/bin/start.sh"]
