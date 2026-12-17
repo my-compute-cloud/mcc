@@ -64,6 +64,7 @@ func (a *Agent) ApplyPolicy(ch PolicyChange) {
 	for _, c := range a.clouds {
 		c.sendPolicy()
 		c.sendCapacity()
+		c.wakeTailnet()
 	}
 	a.refillWarm()
 	if len(ch.Fixed) == 0 {

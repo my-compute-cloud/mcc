@@ -369,13 +369,13 @@ files every five seconds, and when one changes it reads them again:
 - Most of the policy takes effect at once: how many VMs and how big (`max_vms`, `cpus`,
   `memory_mb`, `disk_gb`), which images, repositories, workloads and tasks it takes,
   `active_hours`, `host_tasks.max`, `warm_vms`, network isolation, disk and retention
-  settings, `log_level`. Work already running keeps what it was started with; the next VM is
+  settings, `log_level`, and `tailnet` other than `tailscale`. Work already running keeps what it was started with; the next VM is
   made by the new policy. Each control plane is told the new policy and what the host will
   take under it, and warm VMs of the old size are replaced.
 - What the agent sets up when it starts waits for a fresh agent: `cache_dir`, `cache_scope`,
   `cache_max_gb`, `share_nix_store`, `xcode`, `xcode_metal_toolchain`, `preload_images`,
   `shared_runner`, `host_tasks` other than `max`, `task_output` other than `upload`,
-  `upgrade_wait_minutes`, and declaring the first task or allowing scripts on a host that had
+  `upgrade_wait_minutes`, `tailnet.tailscale`, and declaring the first task or allowing scripts on a host that had
   neither (output is kept only from then). The agent keeps the old values of these, logs which
   changed, and switches to a fresh copy of itself once it is idle, as for an upgrade.
 - A policy that cannot be read, or that is not valid, is not used: the agent logs why and keeps
@@ -1480,6 +1480,43 @@ By default a Tart VM shares the host's network and can reach other machines on i
 must run as root without a password prompt: make the `softnet` binary setuid root, as described
 in Tart's FAQ. The agent checks for that at start-up and logs a warning, then falls back to
 shared networking unless `require_network_isolation` is set.
+
+## A cloud's tailnet
+
+A cloud can have a private network, a tailnet run by a headscale server its owner hosts
+(mycompute.cloud/docs/network). A machine joins it only when its policy says so:
+
+```json
+"tailnet": {
+  "cloud": "default",
+  "routes": ["192.168.1.0/24"],
+  "exit_node": false
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `cloud` | The enrollment whose tailnet to join; empty is `default`. A machine runs one `tailscaled`, so it is on one tailnet, and only that cloud is told this section |
+| `routes` | Subnets this machine offers the tailnet. The tailnet's admin still approves each |
+| `exit_node` | Offer this machine as a way out to the internet |
+| `hostname` | Its name on the tailnet; empty is the OS's |
+| `tailscale` | The full path of the `tailscale` CLI, if it is not on `PATH`, in `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin` or the macOS app |
+
+Tailscale must be installed and its daemon running, and the agent's user must be allowed to
+change it: on Linux, root, or `tailscale set --operator=<user>`. To offer routes from Linux,
+turn on IP forwarding as Tailscale's subnet router guide says.
+
+Once connected, the agent tells the cloud how Tailscale is. If the machine is not on the cloud's
+tailnet, the cloud sends a single-use key, and the agent runs `tailscale up --reset` with it,
+the login server, and the routes and exit node from this section. The key goes in a file only
+the agent can read, which is deleted at once. `--reset` replaces the machine's other Tailscale
+settings, and a machine on another tailnet leaves it. On the tailnet it joined, the agent brings
+the routes and exit node into line with the section each time it connects and whenever the
+section changes (`tailscale set`). Adding the section while the agent runs asks for a key at once;
+removing it leaves Tailscale as it is, and the cloud is no longer told of it. It
+never changes a tailnet it did not join, and without this section it never runs `tailscale` at
+all. The control plane cannot choose the routes, and an agent whose policy has no section for
+that cloud ignores a key.
 
 ## What a job looks like on the host
 

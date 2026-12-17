@@ -5,8 +5,8 @@
   "description": "Messages exchanged over the agent WebSocket. Every message carries type, v (protocol version) and id. Generated types: protocol/gen/messages.ts and agent/internal/protocol/messages.go (run `bun run protocol:gen`).",
   "x-protocol-versions": [1],
   "x-directions": {
-    "agent": ["hello", "capacity", "policy", "status", "heartbeat", "output"],
-    "server": ["challenge", "welcome", "reject", "start", "stop", "config", "attach", "detach"]
+    "agent": ["hello", "capacity", "policy", "status", "heartbeat", "output", "tailnet"],
+    "server": ["challenge", "welcome", "reject", "start", "stop", "config", "attach", "detach", "tailnet_join"]
   },
   "$defs": {
     "Platform": {
@@ -83,9 +83,19 @@
         "share_nix_store": { "type": "boolean" },
         "host_tasks": { "type": "boolean", "description": "Whether work may run on the host itself" },
         "upgrade_wait_minutes": { "type": "integer", "description": "How long running work may hold back a newer agent; 0 means as long as it takes" },
-        "warm_vms": { "type": "integer", "description": "The most VMs the host keeps booted and waiting for its images, whatever they ask; 0 when its owner allows none or the host cannot keep any" }
+        "warm_vms": { "type": "integer", "description": "The most VMs the host keeps booted and waiting for its images, whatever they ask; 0 when its owner allows none or the host cannot keep any" },
+        "tailnet": { "$ref": "#/$defs/TailnetPolicy", "description": "Absent when the host is not to join this cloud's tailnet; the control plane then never sends it a key" }
       },
       "required": ["max_vms", "warm_vms", "allowed_workloads"]
+    },
+    "TailnetPolicy": {
+      "type": "object",
+      "description": "What the host's owner lets the cloud's tailnet have of the host (docs/tailnet.md). Only the one cloud the owner named is told it: a machine is on one tailnet.",
+      "properties": {
+        "routes": { "type": "array", "items": { "type": "string" }, "description": "Subnets the host offers the tailnet, as CIDR prefixes" },
+        "exit_node": { "type": "boolean", "description": "Whether the host offers itself as an exit node" }
+      },
+      "required": ["routes", "exit_node"]
     },
     "TaskParam": {
       "type": "object",
@@ -394,6 +404,33 @@
         "images": { "type": "array", "items": { "$ref": "#/$defs/ImageSpec" } }
       },
       "required": ["pools", "images"]
+    },
+    "Tailnet": {
+      "type": "object",
+      "x-message": "tailnet",
+      "description": "The host's Tailscale state. Sent after welcome by a host whose policy names this cloud's tailnet, and again after each change the agent makes.",
+      "properties": {
+        "state": {
+          "type": "string",
+          "enum": ["absent", "stopped", "needs_login", "starting", "running", "error"],
+          "description": "absent: no tailscale CLI or daemon. error: the agent could not ask it, or its last change failed. The rest are the daemon's own"
+        },
+        "control_url": { "type": "string", "description": "The control server it is logged in to, or would log in to" },
+        "ips": { "type": "array", "items": { "type": "string" }, "description": "Its tailnet addresses" },
+        "dns_name": { "type": "string", "description": "Its MagicDNS name, without the final dot" },
+        "error": { "type": "string", "description": "What went wrong, when state is error" }
+      },
+      "required": ["state"]
+    },
+    "TailnetJoin": {
+      "type": "object",
+      "x-message": "tailnet_join",
+      "description": "Join this cloud's tailnet. Sent only to a host whose policy asks for it and that is not running on it.",
+      "properties": {
+        "login_server": { "type": "string" },
+        "auth_key": { "type": "string", "description": "Single-use and tagged, expiring within minutes" }
+      },
+      "required": ["login_server", "auth_key"]
     }
   }
 }

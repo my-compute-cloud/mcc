@@ -51,10 +51,23 @@ func policyReport(p config.Policy, isolationOK bool) protocol.HostPolicy {
 	}
 }
 
+// tailnetReport is what the cloud is told of the tailnet section, if it names that cloud. The
+// routes are never nil, so that a section with none is still told.
+func tailnetReport(t *config.Tailnet) protocol.TailnetPolicy {
+	if t == nil {
+		return protocol.TailnetPolicy{}
+	}
+	return protocol.TailnetPolicy{Routes: append([]string{}, t.Routes...), ExitNode: t.ExitNode}
+}
+
 // policyReport is the cloud's policy as its control plane is told it, with what the machine can
 // do in place of what the file asks where the two differ.
 func (c *cloud) policyReport() protocol.HostPolicy {
 	r := policyReport(c.policy(), c.isolationOK)
 	r.WarmVms = c.a.warmMax()
+	// Only the cloud the section names is told, and only if this agent can drive tailscale.
+	if c.o.Tailnet != nil {
+		r.Tailnet = tailnetReport(c.policy().TailnetFor(c.name))
+	}
 	return r
 }

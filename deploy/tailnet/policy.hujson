@@ -1,0 +1,24 @@
+// A starting policy for a tailnet MCC's hosts join (https://mycompute.cloud/docs/network). Replace
+// you@ with your headscale user (`headscale users create you`).
+{
+  "groups": {
+    "group:owners": ["you@"],
+  },
+
+  // Keys for these tags come only from the broker. Owning a tag here is what lets headscale
+  // make keys for it.
+  "tagOwners": {
+    "tag:mcc-host": ["group:owners"],
+    "tag:mcc-job": ["group:owners"],
+  },
+
+  "acls": [
+    // You reach everything: hosts, the subnets they offer, and the internet through an exit node.
+    { "action": "accept", "src": ["group:owners"], "dst": ["*:*"] },
+    // Hosts and jobs start nothing. Give tag:mcc-job a rule of its own for what jobs may reach.
+  ],
+
+  // No autoApprovers for tag:mcc-host or tag:mcc-job: a node the control plane added must not
+  // be able to take a subnet's traffic on its own say. Approve a host's routes once:
+  //   headscale nodes list-routes; headscale nodes approve-routes -i <id> -r 192.168.1.0/24
+}

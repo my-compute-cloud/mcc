@@ -46,6 +46,7 @@ import (
 	"github.com/my-compute-cloud/mcc/agent/internal/pqtls"
 	"github.com/my-compute-cloud/mcc/agent/internal/programtask"
 	"github.com/my-compute-cloud/mcc/agent/internal/runnerbin"
+	"github.com/my-compute-cloud/mcc/agent/internal/tailnet"
 	"github.com/my-compute-cloud/mcc/agent/internal/tasklog"
 )
 
@@ -492,6 +493,7 @@ func run(args []string) error {
 		SlotDir:       slotDir(dir, policy),
 		DataDir:       dir,
 		CacheDir:      policy.CacheDir,
+		Tailnet:       tailscaleFor(dir, policy),
 	})
 	// The owner's way in: what the agent is doing, and `mcc drain`.
 	go func() {
@@ -514,6 +516,16 @@ func run(args []string) error {
 		log.Info("starting agent", "version", agent.Version, "cloud", c.Name, "host", c.HostID, "server", c.ServerURL)
 	}
 	return a.Run(ctx)
+}
+
+// tailscaleFor is the machine's tailscale. The agent touches it only while the policy has a
+// tailnet section, which may be added while it runs; the CLI's path is the one it started with.
+func tailscaleFor(dir string, policy config.Policy) agent.Tailscale {
+	ts := &tailnet.Tailscale{StateFile: filepath.Join(dir, "tailnet.json")}
+	if policy.Tailnet != nil {
+		ts.CLI = policy.Tailnet.Tailscale
+	}
+	return ts
 }
 
 // upgradeFrom says where a newer agent would appear and how to start it. A service that

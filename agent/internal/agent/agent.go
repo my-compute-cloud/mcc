@@ -122,6 +122,9 @@ type Options struct {
 	Now func() time.Time
 	// MinBackoff and MaxBackoff bound reconnect delays.
 	MinBackoff, MaxBackoff time.Duration
+	// Tailnet drives the machine's tailscale, for the one cloud the policy's tailnet section
+	// names, if it has one (tailnet.go). Nil: the agent never touches it.
+	Tailnet Tailscale
 }
 
 type assignment struct {
@@ -215,6 +218,12 @@ type cloud struct {
 	// capacityTaken, if set, is called with each capacity read and not yet sent. Tests set it,
 	// holding capacity.
 	capacityTaken func()
+	// tailnet is held while the machine's tailscale is asked or changed, and guards
+	// tailnetTold: what this cloud was last told of it.
+	tailnet     sync.Mutex
+	tailnetTold string
+	// tailnetWake asks the tailnet loop to look again now: the policy changed.
+	tailnetWake chan struct{}
 }
 
 func New(o Options) *Agent {
@@ -272,6 +281,7 @@ func New(o Options) *Agent {
 			assignments: map[string]*assignment{},
 			images:      map[string]protocol.ImageSpec{},
 			ready:       map[string]bool{},
+			tailnetWake: make(chan struct{}, 1),
 		})
 	}
 	return a
@@ -475,6 +485,9 @@ func (c *cloud) session(ctx context.Context) error {
 
 	c.applyConfig(ctx, w.Pools, w.Images)
 	c.sendCapacity()
+	if c.o.Tailnet != nil {
+		go c.tailnetLoop(sctx)
+	}
 
 	interval := time.Duration(w.HeartbeatIntervalSeconds) * time.Second
 	if interval <= 0 {
@@ -514,6 +527,11 @@ func (c *cloud) session(ctx context.Context) error {
 			if err := json.Unmarshal(raw, &m); err == nil {
 				c.applyConfig(ctx, m.Pools, m.Images)
 				c.sendCapacity()
+			}
+		case protocol.TypeTailnetJoin:
+			var m protocol.TailnetJoin
+			if err := json.Unmarshal(raw, &m); err == nil {
+				c.handleTailnetJoin(sctx, m)
 			}
 		default:
 			c.log.Warn("ignoring unexpected message", "type", typ)
@@ -568,6 +586,8 @@ func envelope(m any) {
 	case *protocol.Heartbeat:
 		v.V, v.ID = 1, newID()
 	case *protocol.Output:
+		v.V, v.ID = 1, newID()
+	case *protocol.Tailnet:
 		v.V, v.ID = 1, newID()
 	}
 }

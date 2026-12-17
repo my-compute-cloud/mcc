@@ -16,7 +16,7 @@ import (
 // store shared with jobs; what images are prepared with (Xcode, preloaded container images);
 // the shared Actions runner, which is kept current from the start; work on the host itself,
 // which is set up in its directory and account; the task output store and its listener; and
-// how long an upgrade waits.
+// how long an upgrade waits; and the tailscale CLI's path.
 func KeepFixed(running, next Policy) (Policy, []string) {
 	var fixed []string
 	keep := func(name string, changed bool, restore func()) {
@@ -44,7 +44,23 @@ func KeepFixed(running, next Policy) (Policy, []string) {
 	upload := n.TaskOutput.Upload
 	keep("task_output", !reflect.DeepEqual(withUpload(r.TaskOutput, upload), n.TaskOutput), func() { n.TaskOutput = withUpload(r.TaskOutput, upload) })
 	keep("upgrade_wait_minutes", r.UpgradeWait() != n.UpgradeWait(), func() { n.UpgradeWaitMinutes = r.UpgradeWaitMinutes })
+	// The tailscale CLI is found when the agent starts.
+	if cli := tailscaleCLI(r); cli != tailscaleCLI(*n) {
+		fixed = append(fixed, "tailnet.tailscale")
+		if n.Tailnet != nil {
+			t := *n.Tailnet
+			t.Tailscale = cli
+			n.Tailnet = &t
+		}
+	}
 	return next, fixed
+}
+
+func tailscaleCLI(p Policy) string {
+	if p.Tailnet == nil {
+		return ""
+	}
+	return p.Tailnet.Tailscale
 }
 
 func withUpload(o TaskOutput, upload bool) TaskOutput {

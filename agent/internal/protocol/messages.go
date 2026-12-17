@@ -7,20 +7,22 @@ var Versions = []int{1}
 
 // Message types.
 const (
-	TypeHello     = "hello"
-	TypePolicy    = "policy"
-	TypeCapacity  = "capacity"
-	TypeStatus    = "status"
-	TypeHeartbeat = "heartbeat"
-	TypeChallenge = "challenge"
-	TypeWelcome   = "welcome"
-	TypeReject    = "reject"
-	TypeStart     = "start"
-	TypeStop      = "stop"
-	TypeAttach    = "attach"
-	TypeDetach    = "detach"
-	TypeOutput    = "output"
-	TypeConfig    = "config"
+	TypeHello       = "hello"
+	TypePolicy      = "policy"
+	TypeCapacity    = "capacity"
+	TypeStatus      = "status"
+	TypeHeartbeat   = "heartbeat"
+	TypeChallenge   = "challenge"
+	TypeWelcome     = "welcome"
+	TypeReject      = "reject"
+	TypeStart       = "start"
+	TypeStop        = "stop"
+	TypeAttach      = "attach"
+	TypeDetach      = "detach"
+	TypeOutput      = "output"
+	TypeConfig      = "config"
+	TypeTailnet     = "tailnet"
+	TypeTailnetJoin = "tailnet_join"
 )
 
 // Platform: Host operating system and CPU architecture.
@@ -114,6 +116,16 @@ type HostPolicy struct {
 	UpgradeWaitMinutes int `json:"upgrade_wait_minutes,omitempty"`
 	// The most VMs the host keeps booted and waiting for its images, whatever they ask; 0 when its owner allows none or the host cannot keep any
 	WarmVms int `json:"warm_vms"`
+	// Absent when the host is not to join this cloud's tailnet; the control plane then never sends it a key
+	Tailnet TailnetPolicy `json:"tailnet,omitzero"`
+}
+
+// TailnetPolicy: What the host's owner lets the cloud's tailnet have of the host (docs/tailnet.md). Only the one cloud the owner named is told it: a machine is on one tailnet.
+type TailnetPolicy struct {
+	// Subnets the host offers the tailnet, as CIDR prefixes
+	Routes []string `json:"routes"`
+	// Whether the host offers itself as an exit node
+	ExitNode bool `json:"exit_node"`
 }
 
 // TaskParam: One parameter of a task. A list of these rather than an object, so that the generated types stay simple.
@@ -182,7 +194,7 @@ type Hello struct {
 	Signature   string             `json:"signature"`
 	Assignments []AssignmentReport `json:"assignments"`
 	// The policy the agent is running under. A policy message replaces it when the owner changes it while the agent runs. Absent from agents that do not report it
-	Policy HostPolicy `json:"policy,omitempty"`
+	Policy HostPolicy `json:"policy,omitzero"`
 }
 
 // Policy: The policy the agent runs under now, sent when its owner changed it after the agent said hello. It replaces the one in hello.
@@ -248,9 +260,9 @@ type Status struct {
 	// The stages of the start that have ended so far, in order, for whoever asks why a job was slow to start. Sent with running and with the last status
 	Timings []StageTiming `json:"timings,omitempty"`
 	// What the work used in all. Sent with the last status, by an agent that measured it
-	Usage WorkUsage `json:"usage,omitempty"`
+	Usage WorkUsage `json:"usage,omitzero"`
 	// The machine the work was given, as it has it. Sent with running and with the last status, by an agent whose executor can say
-	Machine WorkMachine `json:"machine,omitempty"`
+	Machine WorkMachine `json:"machine,omitzero"`
 }
 
 // WorkMachine: What a piece of work ran on: its VM, or the host itself for work run there.
@@ -335,7 +347,7 @@ type Heartbeat struct {
 	V    int    `json:"v"`
 	ID   string `json:"id"`
 	// How busy and how full the machine is. Sent with the first heartbeat of a connection and about once a minute after; empty in the others and from agents that do not measure it
-	Usage NodeUsage `json:"usage,omitempty"`
+	Usage NodeUsage `json:"usage,omitzero"`
 }
 
 // Challenge: Sent by the control plane as soon as the socket opens.
@@ -374,7 +386,7 @@ type Start struct {
 	AssignmentID string    `json:"assignment_id"`
 	Isolation    Isolation `json:"isolation,omitempty"`
 	// The VM's image. Absent when isolation is host
-	Image    ImageSpec `json:"image,omitempty"`
+	Image    ImageSpec `json:"image,omitzero"`
 	Workload Workload  `json:"workload"`
 }
 
@@ -444,4 +456,31 @@ type Config struct {
 	ID     string       `json:"id"`
 	Pools  []PoolConfig `json:"pools"`
 	Images []ImageSpec  `json:"images"`
+}
+
+// Tailnet: The host's Tailscale state. Sent after welcome by a host whose policy names this cloud's tailnet, and again after each change the agent makes.
+type Tailnet struct {
+	Type string `json:"type"`
+	V    int    `json:"v"`
+	ID   string `json:"id"`
+	// absent: no tailscale CLI or daemon. error: the agent could not ask it, or its last change failed. The rest are the daemon's own
+	State string `json:"state"`
+	// The control server it is logged in to, or would log in to
+	ControlURL string `json:"control_url,omitempty"`
+	// Its tailnet addresses
+	Ips []string `json:"ips,omitempty"`
+	// Its MagicDNS name, without the final dot
+	DnsName string `json:"dns_name,omitempty"`
+	// What went wrong, when state is error
+	Error string `json:"error,omitempty"`
+}
+
+// TailnetJoin: Join this cloud's tailnet. Sent only to a host whose policy asks for it and that is not running on it.
+type TailnetJoin struct {
+	Type        string `json:"type"`
+	V           int    `json:"v"`
+	ID          string `json:"id"`
+	LoginServer string `json:"login_server"`
+	// Single-use and tagged, expiring within minutes
+	AuthKey string `json:"auth_key"`
 }

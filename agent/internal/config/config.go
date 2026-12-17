@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path"
 	"path/filepath"
@@ -184,6 +185,69 @@ type Policy struct {
 	// Retention is how long what work leaves on the host is kept once nothing uses it
 	// (retention.go).
 	Retention Retention `json:"retention"`
+	// Tailnet puts this machine on one cloud's tailnet (docs/tailnet.md). Absent: the agent
+	// never touches the machine's Tailscale, and no cloud is told it may.
+	Tailnet *Tailnet `json:"tailnet,omitempty"`
+}
+
+// Tailnet is what the owner lets one cloud's tailnet have of this machine. A machine runs one
+// tailscaled, so it is on one tailnet, and it is the machine's policy that names it.
+type Tailnet struct {
+	// Cloud is the enrollment whose tailnet to join. Empty means "default".
+	Cloud string `json:"cloud,omitempty"`
+	// Routes are the subnets this machine offers the tailnet, such as 192.168.1.0/24. The
+	// tailnet's own admin still approves each.
+	Routes []string `json:"routes"`
+	// ExitNode offers this machine as a way out to the internet.
+	ExitNode bool `json:"exit_node"`
+	// Hostname is the machine's name on the tailnet. Empty is Tailscale's choice, the OS's.
+	Hostname string `json:"hostname,omitempty"`
+	// Tailscale is the full path of the tailscale CLI, when it is not where the agent looks.
+	Tailscale string `json:"tailscale,omitempty"`
+}
+
+// TailnetFor is the tailnet section if it names the cloud, or nil.
+func (p Policy) TailnetFor(cloud string) *Tailnet {
+	if p.Tailnet == nil {
+		return nil
+	}
+	name := p.Tailnet.Cloud
+	if name == "" {
+		name = DefaultCloud
+	}
+	if name != cloud {
+		return nil
+	}
+	return p.Tailnet
+}
+
+var tailnetHostname = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
+
+func (t *Tailnet) validate() error {
+	if t.Cloud != "" {
+		if err := CheckCloudName(t.Cloud); err != nil {
+			return err
+		}
+	}
+	for _, r := range t.Routes {
+		pre, err := netip.ParsePrefix(r)
+		if err != nil {
+			return fmt.Errorf("routes: %q is not a subnet such as 192.168.1.0/24", r)
+		}
+		if pre != pre.Masked() {
+			return fmt.Errorf("routes: %q has host bits set; did you mean %s?", r, pre.Masked())
+		}
+		if pre.Bits() == 0 {
+			return fmt.Errorf("routes: %q is everything; use exit_node instead", r)
+		}
+	}
+	if t.Hostname != "" && !tailnetHostname.MatchString(t.Hostname) {
+		return fmt.Errorf("hostname: %q is not a host name", t.Hostname)
+	}
+	if t.Tailscale != "" && !filepath.IsAbs(t.Tailscale) {
+		return fmt.Errorf("tailscale: give the CLI's full path")
+	}
+	return nil
 }
 
 // TaskOutput limits the output kept of tasks. Zero values mean the defaults.
@@ -557,6 +621,11 @@ func LoadPolicy(dir string) (Policy, error) {
 }
 
 func (p Policy) Validate() error {
+	if p.Tailnet != nil {
+		if err := p.Tailnet.validate(); err != nil {
+			return fmt.Errorf("policy: tailnet: %w", err)
+		}
+	}
 	if p.WarmVMs != nil && *p.WarmVMs < 0 {
 		return fmt.Errorf("policy: warm_vms must not be negative")
 	}
