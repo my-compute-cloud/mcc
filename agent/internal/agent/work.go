@@ -65,6 +65,15 @@ const sameRunner = `mcc_same_runner() {
 //     rustup and `cargo install` put programs, and the account's config.toml. In a guest,
 //     whose home goes with the VM, the two directories are linked into cargo's home if it has
 //     none of its own ("link"). On the host the account's own ~/.cargo is left as it is.
+//     In a Linux guest, which names where its shares are ($2), what cargo unpacks from those
+//     downloads, registry/src and git/checkouts, stays on the guest's own disk: a directory of
+//     the guest's is mounted over each. They are some forty thousand files for a large build,
+//     and each file a guest has looked at on a share keeps a file open in the host's VM
+//     process, and with it one of the host's vnodes, until the guest forgets it. macOS gives
+//     a 64 GB Mac 263168 vnodes in all; two VMs each holding a build's sources, beside what the host
+//     itself has open, ran out of them, and cargo and rustc in the guest were told "Too many
+//     open files in system". Unpacking a crate again takes cargo a moment; the archives it
+//     unpacks, registry/cache, and git's databases stay in the cache.
 //   - sccache keeps what it compiled in sccache, through SCCACHE_DIR, unless that is set
 //     already. It means something only to a build that runs sccache with no other store: one
 //     that names a store of its own, GitHub's cache for one, uses that as before.
@@ -74,7 +83,7 @@ const sameRunner = `mcc_same_runner() {
 //     cargo builds for the machine it runs on has the same name whichever machine that is.
 const rustCache = `mcc_rust_cache() {
   [ -n "${MCC_CACHE_DIR:-}" ] || return 0
-  local home="$MCC_CACHE_DIR/cargo" cargo d
+  local home="$MCC_CACHE_DIR/cargo" cargo d own
   mkdir -p "$home/registry" "$home/git" "$MCC_CACHE_DIR/sccache" 2>/dev/null || return 0
   export MCC_CARGO_HOME="$home"
   export MCC_CARGO_TARGET_DIR="$MCC_CACHE_DIR/cargo-target/$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m)"
@@ -86,6 +95,14 @@ const rustCache = `mcc_rust_cache() {
     if [ ! -e "$cargo/$d" ] && [ ! -L "$cargo/$d" ]; then
       ln -s "$home/$d" "$cargo/$d" 2>/dev/null || true
     fi
+  done
+  [ -n "${2:-}" ] || return 0
+  case "$(readlink -f "$home")" in "$2"/*) ;; *) return 0 ;; esac
+  sudo -n true 2>/dev/null || return 0
+  for d in registry/src git/checkouts; do
+    own="$HOME/.cache/mcc-cargo/$d"
+    mkdir -p "$home/$d" "$own" 2>/dev/null || continue
+    mountpoint -q "$home/$d" 2>/dev/null || sudo -n mount --bind "$own" "$home/$d" 2>/dev/null || true
   done
 }
 `
@@ -225,7 +242,7 @@ echo "` + stageMarker + stageNixSetup + `"
   . /etc/mcc/job-env
 fi
 # After the image's own say, which may have set where cargo's home is.
-` + rustCache + `mcc_rust_cache link || true
+` + rustCache + `mcc_rust_cache link "$SHARES" || true
 ` + gitStore + `mcc_git_store "$HOME" || true
 echo "` + stageMarker + stageRunnerConnect + `"
 cd "$RUNNER"
@@ -531,14 +548,15 @@ func hostTaskCache(dir string) string {
 // guestTaskCache is the same in a VM, where the cache is a share, reached through a link
 // without spaces in its path as a job's is.
 func guestTaskCache(platform string) string {
-	share := macSharesDir + "/" + cacheShare
+	share, shares := macSharesDir+"/"+cacheShare, ""
 	if platform == "linux" {
 		share = executor.LinuxSharesDir + "/" + cacheShare
+		shares = " " + shellQuote(executor.LinuxSharesDir)
 	}
 	return "if [ -d " + shellQuote(share) + " ]; then\n" +
 		"  ln -sfn " + shellQuote(share) + ` "$HOME/.mcc-cache"` + "\n" +
 		`  export MCC_CACHE_DIR="$HOME/.mcc-cache"` + "\nfi\n" +
-		rustCache + "mcc_rust_cache link || true\n"
+		rustCache + "mcc_rust_cache link" + shares + " || true\n"
 }
 
 // taskOutcome is how a task ended, in the words a finish hook is told.

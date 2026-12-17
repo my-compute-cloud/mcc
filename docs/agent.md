@@ -28,6 +28,12 @@ ship it).
   agent in the user's session and logs to `~/Library/Logs/mcc-agent.log`. Until the host is
   enrolled the service exits cleanly.
 
+  The module also raises the Mac's kernel limits that VMs' shares use up, at each activation
+  and, through a launchd daemon, at boot: `kern.maxvnodes` and `kern.maxfiles` to 1048576 and
+  `kern.maxfilesperproc` to 524288 (`services.mcc-agent.kernelLimits`; a limit already higher
+  is left alone). See [Rust](#rust) for why. Installed any other way, raise them yourself, for
+  example `sudo sysctl -w kern.maxvnodes=1048576`, which lasts until the Mac restarts.
+
   The flake's package is the signed release binary; `packages.agent-source` builds from source.
 
 - **Homebrew:** `brew install my-compute-cloud/tap/mcc`
@@ -601,6 +607,17 @@ unless the image already has them. On the host nothing is linked: the account's 
 is yours, and it already keeps its downloads between runs. A task or job on the host that
 wants the cache's copies, to share them with VM jobs, links them itself or sets
 `CARGO_HOME="$MCC_CARGO_HOME"`.
+
+In a Linux VM, what cargo unpacks from those downloads (`registry/src`, `git/checkouts`) stays
+on the VM's own disk: the agent mounts a directory of the guest's over each of the two in the
+cache. The archives (`registry/cache`), the index and git's databases are still shared. On a
+Mac, every file a VM has looked at on a share holds one of the host's vnodes (263168 in all)
+until the VM forgets it, and a large build's unpacked sources are tens of thousands of files;
+with two VMs building at once, the host ran out, and cargo and rustc in the VMs failed with
+"Too many open files in system". For the same reason each Linux VM on a Mac is made to forget
+the files it has seen on its shares once it holds more than a fifth of the host's vnodes (and
+never fewer than 50000): about 200000 once the nix-darwin module has raised them, 52633 with
+macOS's own limit.
 
 **Compiled crates.** There are two ways to keep them, and the agent provides the place for
 both because neither is right for every build:

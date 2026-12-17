@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -539,7 +540,7 @@ fi
 func (t *Tart) linuxGuestSetup(ctx context.Context, h executor.Handle, shares bool) error {
 	script := noAutoUpgradesScript
 	if shares {
-		script += mountSharesScript
+		script += shareInodesScript(shareInodeLimit(hostVnodes())) + mountSharesScript
 	}
 	var out bytes.Buffer
 	code, err := t.Exec(ctx, h, executor.Command{Script: script, Output: &out})
@@ -561,6 +562,52 @@ mountpoint -q "$D" && exit 0
 sudo mkdir -p "$D"
 sudo mount -t virtiofs com.apple.virtio-fs.automount "$D"
 `
+
+// shareInodeLimit is how many files on the shares a Linux guest may keep in its inode cache
+// before it is made to forget them (shareInodesScript): a fifth of the host's vnodes, so that
+// two or three VMs leave the host itself plenty, and never fewer than minShareInodes. The
+// agent's nix-darwin module raises the host's vnodes to 1048576, which lets each VM keep about
+// 200000; with macOS's own 263168 it is about 50000.
+func shareInodeLimit(vnodes int) int {
+	return max(vnodes/5, minShareInodes)
+}
+
+// minShareInodes is the least a Linux guest may keep, whatever the host has.
+const minShareInodes = 50000
+
+// hostVnodes is the host's kern.maxvnodes, or 0 where there is none.
+var hostVnodes = maxVnodes
+
+// shareInodesScript bounds what a Linux guest's shares cost the host. For each file the guest
+// keeps in its inode cache, Virtualization.framework's process for the VM keeps that file open
+// on the host, and with it one of the host's vnodes, until the guest forgets the file; and a
+// guest with memory to spare forgets nothing. A Mac has kern.maxvnodes vnodes (263168 unless
+// raised) for everything it runs, and when they are all in use, opening a file fails with
+// ENFILE: the VMs' builds were told "Too many open files in system", on the host's account,
+// not their own. So a watcher in the guest drops the guest's cached dentries and inodes (not
+// what files hold: drop_caches mode 2) whenever its shares' inodes, the fuse_inode slab, pass
+// the limit; the host's process then closes those files. Nothing here fails a guest that
+// cannot run it.
+func shareInodesScript(limit int) string {
+	return `sudo -n tee /usr/local/sbin/mcc-share-inodes >/dev/null 2>&1 <<'WATCH' || true
+#!/bin/sh
+while :; do
+  n=$(awk '$1 == "fuse_inode" { print $2; exit }' /proc/slabinfo 2>/dev/null)
+  if [ "${n:-0}" -gt ` + strconv.Itoa(limit) + ` ]; then
+    echo 2 > /proc/sys/vm/drop_caches
+  fi
+  sleep 1
+done
+WATCH
+if sudo -n chmod 755 /usr/local/sbin/mcc-share-inodes 2>/dev/null; then
+  if command -v systemd-run >/dev/null 2>&1; then
+    sudo -n systemd-run --unit=mcc-share-inodes --quiet /usr/local/sbin/mcc-share-inodes >/dev/null 2>&1 || true
+  else
+    sudo -n setsid /usr/local/sbin/mcc-share-inodes </dev/null >/dev/null 2>&1 &
+  fi
+fi
+`
+}
 
 // ErrSessionLost is what Exec returns when the command it ran is gone from the guest but
 // tart exec has not returned, as when the guest's tart-guest-agent was restarted under it.

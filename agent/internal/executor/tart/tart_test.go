@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -524,6 +525,9 @@ func TestContainerImagesArePulledIntoLinuxBases(t *testing.T) {
 
 func TestLinuxGuestSharesAreMountedBeforeTheJob(t *testing.T) {
 	tt, logf := stubTart(t)
+	was := hostVnodes
+	hostVnodes = func() int { return 1048576 }
+	t.Cleanup(func() { hostVnodes = was })
 	ctx := context.Background()
 	img := protocol.ImageSpec{Name: "ubuntu", Source: "ghcr.io/my-compute-cloud/ubuntu-runner:24.04", Platform: "linux"}
 	if err := tt.Prepare(ctx, img); err != nil {
@@ -541,8 +545,8 @@ func TestLinuxGuestSharesAreMountedBeforeTheJob(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = tt.Stop(ctx, h)
-	if b, _ := os.ReadFile(logf); strings.Contains(string(b), "mount -t virtiofs") {
-		t.Fatal("a mount was attempted although nothing is shared")
+	if b, _ := os.ReadFile(logf); strings.Contains(string(b), "mount -t virtiofs") || strings.Contains(string(b), "mcc-share-inodes") {
+		t.Fatal("a mount, or its watcher, was set up although nothing is shared")
 	}
 	h, err = tt.Start(ctx, "shared", img, executor.StartOptions{
 		SharedDirs: map[string]executor.SharedDir{"mcc-runner": {Path: "/runner/2.330.0"}},
@@ -553,6 +557,14 @@ func TestLinuxGuestSharesAreMountedBeforeTheJob(t *testing.T) {
 	_ = tt.Stop(ctx, h)
 	if !mounted() {
 		t.Fatalf("the shares were not mounted in the Linux guest: %q", calls(t, logf))
+	}
+	// And the guest is made to forget files on the shares before it holds too many of the
+	// host's vnodes.
+	b, _ := os.ReadFile(logf)
+	for _, want := range []string{"systemd-run --unit=mcc-share-inodes", `$1 == "fuse_inode"`, "-gt 209715", "echo 2 > /proc/sys/vm/drop_caches"} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("missing %q in what the Linux guest was asked:\n%s", want, b)
+		}
 	}
 }
 
@@ -640,5 +652,23 @@ func TestALinuxGuestDoesNotUpgradeItselfWhileItWorks(t *testing.T) {
 		if strings.HasPrefix(c, "exec mcc-mac") && !strings.HasSuffix(c, " true") {
 			t.Fatalf("a macOS guest was asked %q", c)
 		}
+	}
+}
+
+// Each Linux VM may keep a fifth of the host's vnodes on its shares: about 200000 once the
+// agent's nix-darwin module has raised them, and never fewer than 50000, as with macOS's own.
+func TestALinuxGuestKeepsAFifthOfTheHostsVnodes(t *testing.T) {
+	for _, c := range []struct{ vnodes, want int }{
+		{1048576, 209715},
+		{263168, 52633},
+		{100000, 50000},
+		{0, 50000},
+	} {
+		if got := shareInodeLimit(c.vnodes); got != c.want {
+			t.Errorf("with %d vnodes a guest may keep %d, want %d", c.vnodes, got, c.want)
+		}
+	}
+	if maxVnodes() <= 0 && runtime.GOOS == "darwin" {
+		t.Error("kern.maxvnodes could not be read")
 	}
 }

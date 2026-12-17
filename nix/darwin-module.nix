@@ -40,6 +40,25 @@ let
   #     and in Login Items: mcc-agent, where a store path would be named by its hash.
   launcher = "/nix/var/nix/profiles/system/sw/bin/mcc-agent";
 
+  # The kernel's limits the VMs' shares need, set at boot and on each activation. Each file a
+  # Linux VM keeps in its inode cache on a share holds a file open on the host, and with it a
+  # vnode, so the defaults (263168 vnodes on a 64 GB Mac) are what all VMs and the host
+  # itself share. The agent lets each Linux VM keep a fifth of the vnodes (docs/agent.md).
+  # A limit already higher is left as it is.
+  limits = pkgs.writeShellScript "mcc-kernel-limits" ''
+    raise() {
+      local now
+      now=$(/usr/sbin/sysctl -n "$1" 2>/dev/null) || return 0
+      if [ "$now" -lt "$2" ]; then
+        /usr/sbin/sysctl -w "$1=$2" >/dev/null || echo "mcc: could not raise $1 to $2 (it is $now)" >&2
+      fi
+    }
+    # Files before vnodes, and the system's files before a process's, which may not exceed them.
+    raise kern.maxfiles ${toString cfg.kernelLimits.maxfiles}
+    raise kern.maxfilesperproc ${toString cfg.kernelLimits.maxfilesperproc}
+    raise kern.maxvnodes ${toString cfg.kernelLimits.maxvnodes}
+  '';
+
   start = pkgs.writeShellScriptBin "mcc-agent" ''
     set -euo pipefail
     export PATH=${
@@ -100,6 +119,29 @@ in
       '';
     };
 
+    kernelLimits = {
+      maxvnodes = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 1048576;
+        description = ''
+          kern.maxvnodes to raise the Mac's to. Each file a Linux VM keeps in its cache on a
+          share holds a vnode on the host; when they run out, opening any file on the Mac fails
+          with "Too many open files in system". Each vnode in use costs the kernel about a
+          kilobyte of memory.
+        '';
+      };
+      maxfiles = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 1048576;
+        description = "kern.maxfiles to raise the Mac's to: the files open on the host, those the VMs hold included.";
+      };
+      maxfilesperproc = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 524288;
+        description = "kern.maxfilesperproc to raise the Mac's to: what one VM's process may hold. At most kernelLimits.maxfiles.";
+      };
+    };
+
     clouds = lib.mkOption {
       type = lib.types.attrsOf (lib.types.attrsOf lib.types.anything);
       default = { };
@@ -125,6 +167,10 @@ in
         message = "services.mcc-agent needs Apple Silicon: Tart does not run on Intel Macs.";
       }
       {
+        assertion = cfg.kernelLimits.maxfilesperproc <= cfg.kernelLimits.maxfiles;
+        message = "services.mcc-agent.kernelLimits.maxfilesperproc must not exceed maxfiles.";
+      }
+      {
         assertion = cfg.user != null;
         message = "services.mcc-agent.user or system.primaryUser must be set.";
       }
@@ -137,8 +183,15 @@ in
 
     # An update that changes the agent restarts nothing, so it says what will happen.
     system.activationScripts.postActivation.text = ''
+      ${limits}
       echo "mcc: the agent is not restarted by this. If a newer one was installed, the running one switches to it once it is idle; \`mcc check\` says where that stands." >&2
     '';
+
+    # The kernel's limits do not outlive a restart; this sets them again at boot.
+    launchd.daemons.mcc-kernel-limits.serviceConfig = {
+      ProgramArguments = [ "${limits}" ];
+      RunAtLoad = true;
+    };
 
     launchd.user.agents.mcc-agent.serviceConfig = {
       ProgramArguments = [ launcher ];

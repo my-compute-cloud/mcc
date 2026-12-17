@@ -289,3 +289,69 @@ func TestATaskInAVMIsGivenItsCacheAsAShare(t *testing.T) {
 		t.Errorf("a run that names no repository was given %+v", opts.SharedDirs)
 	}
 }
+
+// A Linux guest keeps what cargo unpacks on its own disk, with the downloads still in the
+// cache: each file a guest has looked at on a share holds one of the host's vnodes, and a
+// build's unpacked sources, tens of thousands of files, ran the host out of them.
+func TestALinuxGuestUnpacksCratesOntoItsOwnDisk(t *testing.T) {
+	shares, home, bin := t.TempDir(), t.TempDir(), t.TempDir()
+	shares, _ = filepath.EvalSymlinks(shares) // macOS's temporary directory is behind a link
+	cacheDir := filepath.Join(shares, "mcc-cache")
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The guest reaches the share through a link in its home, as the entry commands make it.
+	link := filepath.Join(home, ".mcc-cache")
+	if err := os.Symlink(cacheDir, link); err != nil {
+		t.Fatal(err)
+	}
+	asked := filepath.Join(bin, "asked")
+	fakes := map[string]string{
+		"sudo":       "#!/bin/sh\necho \"$*\" >> " + asked + "\n",
+		"mountpoint": "#!/bin/sh\nexit 1\n",
+	}
+	for name, body := range fakes {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(how string) []string {
+		_ = os.Remove(asked)
+		script := "set -euo pipefail\n" + rustCache + "mcc_rust_cache " + how + "\n"
+		cmd := exec.Command("bash", "-c", script)
+		cmd.Env = []string{"PATH=" + bin + ":" + os.Getenv("PATH"), "HOME=" + home, "MCC_CACHE_DIR=" + link}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("the Rust set-up failed: %v\n%s", err, out)
+		}
+		b, _ := os.ReadFile(asked)
+		var mounts []string
+		for _, l := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+			if strings.Contains(l, "mount") {
+				mounts = append(mounts, l)
+			}
+		}
+		return mounts
+	}
+
+	mounts := run("link " + shellQuote(shares))
+	want := []string{
+		"-n mount --bind " + filepath.Join(home, ".cache/mcc-cargo/registry/src") + " " + filepath.Join(link, "cargo/registry/src"),
+		"-n mount --bind " + filepath.Join(home, ".cache/mcc-cargo/git/checkouts") + " " + filepath.Join(link, "cargo/git/checkouts"),
+	}
+	if strings.Join(mounts, "\n") != strings.Join(want, "\n") {
+		t.Errorf("mounted\n%s\nwant\n%s", strings.Join(mounts, "\n"), strings.Join(want, "\n"))
+	}
+	// The downloads themselves are still the cache's.
+	if to, _ := os.Readlink(filepath.Join(home, ".cargo", "registry")); to != filepath.Join(link, "cargo", "registry") {
+		t.Errorf("~/.cargo/registry links to %q", to)
+	}
+
+	// A macOS guest, which names no shares, and a cache that is not on a share are left as
+	// they were.
+	if mounts := run("link"); len(mounts) != 0 {
+		t.Errorf("a guest naming no shares mounted %v", mounts)
+	}
+	if mounts := run("link " + shellQuote(filepath.Join(shares, "elsewhere"))); len(mounts) != 0 {
+		t.Errorf("a cache not on the shares had %v", mounts)
+	}
+}
