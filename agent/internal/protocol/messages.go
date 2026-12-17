@@ -8,6 +8,7 @@ var Versions = []int{1}
 // Message types.
 const (
 	TypeHello     = "hello"
+	TypePolicy    = "policy"
 	TypeCapacity  = "capacity"
 	TypeStatus    = "status"
 	TypeHeartbeat = "heartbeat"
@@ -180,8 +181,16 @@ type Hello struct {
 	// base64 Ed25519 signature over "mcc-hello\n" + nonce + "\n" + host_id
 	Signature   string             `json:"signature"`
 	Assignments []AssignmentReport `json:"assignments"`
-	// The policy the agent is running under. It reads its policy when it starts, so this is current for as long as the connection lasts. Absent from agents that do not report it
+	// The policy the agent is running under. A policy message replaces it when the owner changes it while the agent runs. Absent from agents that do not report it
 	Policy HostPolicy `json:"policy,omitempty"`
+}
+
+// Policy: The policy the agent runs under now, sent when its owner changed it after the agent said hello. It replaces the one in hello.
+type Policy struct {
+	Type   string     `json:"type"`
+	V      int        `json:"v"`
+	ID     string     `json:"id"`
+	Policy HostPolicy `json:"policy"`
 }
 
 type Capacity struct {

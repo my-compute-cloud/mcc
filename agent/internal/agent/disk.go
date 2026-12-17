@@ -50,7 +50,7 @@ func readDisks(volumes []usageVolume) []diskReading {
 // resumes it once every volume has the high one. In between, it leaves the agent as it is, so
 // that a volume close to the mark does not have it drain and resume over and over.
 func (a *Agent) checkDisk(readings []diskReading) {
-	lowAt, highAt := a.o.Policy.FreeDisk()
+	lowAt, highAt := a.policy().FreeDisk()
 	a.mu.Lock()
 	draining := a.draining[DrainDisk]
 	a.mu.Unlock()

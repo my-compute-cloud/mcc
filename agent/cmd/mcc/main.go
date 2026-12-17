@@ -364,7 +364,7 @@ func run(args []string) error {
 			go jc.Prune()
 			c.Cache = jc
 		}
-		keepsOutput = keepsOutput || len(p.Tasks) > 0 || p.WorkloadAllowed("script")
+		keepsOutput = keepsOutput || p.KeepsOutput()
 		hostRunner = hostRunner || (p.HostTasks.Enabled && p.HostTasks.GitHubRunner)
 		sharesNix = sharesNix || p.ShareNixStore
 		clouds = append(clouds, c)
@@ -499,6 +499,14 @@ func run(args []string) error {
 			log.Warn("the agent cannot be asked what it is doing, or to drain", "err", err)
 		}
 	}()
+	// A change to the policy files takes effect without starting the agent again.
+	watch := &policyWatch{dir: dir, apply: a.ApplyPolicy, log: log, level: level, verbose: *verbose,
+		started: policy, now: policy, startedClouds: map[string]config.Policy{}, nowClouds: map[string]config.Policy{}}
+	for _, c := range clouds {
+		watch.clouds = append(watch.clouds, c.Name)
+		watch.startedClouds[c.Name], watch.nowClouds[c.Name] = c.Policy, c.Policy
+	}
+	go watch.run(ctx)
 	// A newer agent installed where this one was started from takes over once this one is idle,
 	// and so does one its owner points it at with `mcc use`.
 	go a.WatchUpgrade(ctx, upgradeFrom(policy))

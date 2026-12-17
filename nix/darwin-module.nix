@@ -17,14 +17,12 @@
 let
   cfg = config.services.mcc-agent;
   home = "/Users/${cfg.user}";
-  policyFile = pkgs.writeText "mcc-policy.json" (builtins.toJSON cfg.policy);
+  # The policy is in /etc, where activation puts each new one, and not at its store path: the
+  # running agent puts a changed policy in force where it finds it, without starting again, and
+  # the launcher below stays the same, so a new policy is not taken for a new agent.
+  policyFile = "/etc/mcc/policy.json";
   # One file per cloud, named as the agent looks for them (MCC_CLOUD_POLICY_DIR).
-  cloudPolicies = pkgs.linkFarm "mcc-cloud-policies" (
-    lib.mapAttrsToList (name: policy: {
-      name = "${name}.json";
-      path = pkgs.writeText "mcc-cloud-${name}.json" (builtins.toJSON policy);
-    }) cfg.clouds
-  );
+  cloudPolicyDir = "/etc/mcc/clouds";
 
   # Where launchd finds the agent's launcher: in the system profile, under a name that does
   # not change from one version to the next.
@@ -69,7 +67,7 @@ let
     }:/usr/bin:/bin:/usr/sbin:/sbin
     export MCC_HOME=${lib.escapeShellArg cfg.stateDir}
     ${lib.optionalString (cfg.policy != { }) "export MCC_POLICY_FILE=${policyFile}"}
-    ${lib.optionalString (cfg.clouds != { }) "export MCC_CLOUD_POLICY_DIR=${cloudPolicies}"}
+    ${lib.optionalString (cfg.clouds != { }) "export MCC_CLOUD_POLICY_DIR=${cloudPolicyDir}"}
     if [ ! -f "$MCC_HOME/state.json" ] && ! ls "$MCC_HOME"/clouds/*/state.json >/dev/null 2>&1; then
       echo "The MCC agent is not enrolled; run: mcc enroll --server URL TOKEN" >&2
       # A clean exit, so that launchd does not keep restarting an unenrolled agent.
@@ -181,10 +179,17 @@ in
       start
     ];
 
+    environment.etc = lib.mkMerge [
+      (lib.mkIf (cfg.policy != { }) { "mcc/policy.json".text = builtins.toJSON cfg.policy; })
+      (lib.mapAttrs' (
+        name: policy: lib.nameValuePair "mcc/clouds/${name}.json" { text = builtins.toJSON policy; }
+      ) cfg.clouds)
+    ];
+
     # An update that changes the agent restarts nothing, so it says what will happen.
     system.activationScripts.postActivation.text = ''
       ${limits}
-      echo "mcc: the agent is not restarted by this. If a newer one was installed, the running one switches to it once it is idle; \`mcc check\` says where that stands." >&2
+      echo "mcc: the agent is not restarted by this. A changed policy takes effect within seconds; if a newer agent was installed, the running one switches to it once it is idle. \`mcc check\` says where that stands." >&2
     '';
 
     # The kernel's limits do not outlive a restart; this sets them again at boot.

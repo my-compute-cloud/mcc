@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -161,6 +162,8 @@ type Agent struct {
 	log    *slog.Logger
 	awake  *power.Awake
 	clouds []*cloud
+	// live is the policy the agent runs under now (livepolicy.go).
+	live atomic.Pointer[policies]
 
 	// admit is held while a start is checked against what is running and then counted, so that
 	// two clouds asking for the last slot at once do not both get it.
@@ -241,6 +244,11 @@ func New(o Options) *Agent {
 	if len(enrolled) == 0 {
 		enrolled = []Cloud{{Name: config.DefaultCloud, ServerURL: o.ServerURL, HostID: o.HostID, Identity: o.Identity, Policy: o.Policy, Cache: o.Cache}}
 	}
+	live := &policies{machine: o.Policy, clouds: map[string]config.Policy{}, resources: o.Resources}
+	for _, e := range enrolled {
+		live.clouds[e.Name] = e.Policy
+	}
+	a.live.Store(live)
 	for _, e := range enrolled {
 		co := o
 		co.Clouds = nil
@@ -272,12 +280,12 @@ func New(o Options) *Agent {
 // Run cleans up leftovers from a previous run, then keeps a connection to each cloud's control
 // plane until ctx ends. On return all VMs it started have been stopped.
 func (a *Agent) Run(ctx context.Context) error {
-	if a.o.Policy.NetworkIsolation() && !a.isolationOK {
+	if a.policy().NetworkIsolation() && !a.isolationOK {
 		why := "this host cannot isolate VMs from its network"
 		if e, ok := a.o.Executor.(interface{ NetworkIsolationMissing() string }); ok {
 			why = e.NetworkIsolationMissing()
 		}
-		if a.o.Policy.RequireNetworkIsolation {
+		if a.policy().RequireNetworkIsolation {
 			a.log.Error("network isolation is required by policy but unavailable; VMs will be refused: " + why)
 		} else {
 			a.log.Warn("network isolation unavailable: " + why)
@@ -516,7 +524,7 @@ func (c *cloud) session(ctx context.Context) error {
 func (c *cloud) heartbeat(ctx context.Context, every time.Duration) {
 	t := time.NewTicker(every)
 	defer t.Stop()
-	lastActive := c.o.Policy.Active(c.o.Now())
+	lastActive := c.policy().Active(c.o.Now())
 	// The first heartbeat of a connection says how the machine is, and one about every minute
 	// after. The rest only keep the connection alive.
 	var measured time.Time
@@ -537,7 +545,7 @@ func (c *cloud) heartbeat(ctx context.Context, every time.Duration) {
 			}
 			c.send(beat)
 			// Re-announce capacity when active hours start or end.
-			if active := c.o.Policy.Active(c.o.Now()); active != lastActive {
+			if active := c.policy().Active(c.o.Now()); active != lastActive {
 				lastActive = active
 				c.sendCapacity()
 			}
@@ -552,6 +560,8 @@ func envelope(m any) {
 	case *protocol.Hello:
 		v.V, v.ID = 1, newID()
 	case *protocol.Capacity:
+		v.V, v.ID = 1, newID()
+	case *protocol.Policy:
 		v.V, v.ID = 1, newID()
 	case *protocol.Status:
 		v.V, v.ID = 1, newID()
@@ -701,12 +711,12 @@ func (a *Agent) count(pick func(*assignment) bool) int {
 // never more than the machine's. A guest platform may have a lower limit of its own
 // (guestLimit).
 func (c *cloud) slotsTotal() int {
-	return min(c.o.Policy.MaxVMs, c.a.o.Policy.MaxVMs)
+	return min(c.policy().MaxVMs, c.a.policy().MaxVMs)
 }
 
 // freeSlots is how many more VMs this cloud may start now.
 func (c *cloud) freeSlots() int {
-	return max(0, min(c.slotsTotal()-c.count(isVM), c.a.o.Policy.MaxVMs-c.a.count(isVM)))
+	return max(0, min(c.slotsTotal()-c.count(isVM), c.a.policy().MaxVMs-c.a.count(isVM)))
 }
 
 // guestPlatform is an image's guest platform; images from before the field are macOS.
@@ -732,33 +742,33 @@ func (c *cloud) activeOn(platform string) int {
 // hostSlots is how much work this host runs directly at once: none unless the owner allows it,
 // and none where policy demands network isolation, which such work cannot have.
 func (c *cloud) hostSlots() int {
-	if c.o.HostExecutor == nil || c.o.Policy.RequireNetworkIsolation {
+	if c.o.HostExecutor == nil || c.policy().RequireNetworkIsolation {
 		return 0
 	}
-	return c.o.Policy.HostTasks.Slots()
+	return c.policy().HostTasks.Slots()
 }
 
 func (c *cloud) accepting() bool {
 	if c.Draining() != "" {
 		return false
 	}
-	if !c.o.Policy.Active(c.o.Now()) {
+	if !c.policy().Active(c.o.Now()) {
 		return false
 	}
-	return !(c.o.Policy.RequireNetworkIsolation && !c.isolationOK)
+	return !(c.policy().RequireNetworkIsolation && !c.isolationOK)
 }
 
 // hostRoom is how much more work this cloud may run on the host itself now: what its own share
 // leaves, and never more than the machine has left.
 func (c *cloud) hostRoom() int {
-	return max(0, min(c.hostSlots()-c.count(onHost), c.a.o.Policy.HostTasks.Slots()-c.a.count(onHost)))
+	return max(0, min(c.hostSlots()-c.count(onHost), c.a.policy().HostTasks.Slots()-c.a.count(onHost)))
 }
 
 // freeHostSlots is zero until there is something the host can run: a runner to give a GitHub
 // job (unlike a VM, the host has no image with one in it to fall back on), or a task its owner
 // has declared.
 func (c *cloud) freeHostSlots() int {
-	if c.hostRunner() == "" && len(c.o.Policy.Tasks) == 0 {
+	if c.hostRunner() == "" && len(c.policy().Tasks) == 0 {
 		return 0
 	}
 	return c.hostRoom()
@@ -773,7 +783,7 @@ func (c *cloud) activeTask(name string) int {
 // hosts by. Whether one can run here on the host itself is in the host's slots, not here.
 func (c *cloud) declaredTasks() []protocol.TaskCapacity {
 	var out []protocol.TaskCapacity
-	for name, t := range c.o.Policy.Tasks {
+	for name, t := range c.policy().Tasks {
 		out = append(out, protocol.TaskCapacity{Name: name, TimeoutSeconds: int(t.Timeout() / time.Second), MaxConcurrent: t.MaxConcurrent, Stdin: t.Stdin})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
@@ -830,7 +840,7 @@ func (c *cloud) sendCapacity() {
 		ImagesWarm:     c.warmImages(c.connCtxOr()),
 		HostSlotsTotal: c.hostSlots(), HostSlotsFree: c.freeHostSlots(), Tasks: c.declaredTasks(),
 		OutputAddress: c.o.OutputAddress, OutputPin: c.o.OutputPin, OutputKey: outputKey, OutputKemKey: outputKEMKey,
-		Scripts:  c.o.Policy.WorkloadAllowed("script"),
+		Scripts:  c.policy().WorkloadAllowed("script"),
 		Draining: c.Draining(),
 	}
 	if c.capacityTaken != nil {
@@ -868,7 +878,7 @@ func (c *cloud) applyConfig(ctx context.Context, pools []protocol.PoolConfig, im
 	pooled := c.pooled
 	c.mu.Unlock()
 	for _, img := range images {
-		if pooled[img.Name] && !c.o.Policy.ImageAllowed(img.Source) {
+		if pooled[img.Name] && !c.policy().ImageAllowed(img.Source) {
 			c.log.Warn("image not allowed by local policy; not preparing it", "image", img.Name, "source", img.Source)
 		}
 	}
@@ -889,7 +899,7 @@ func (c *cloud) prepareMissing(ctx context.Context) {
 	}
 	c.mu.Unlock()
 	for _, img := range images {
-		if !c.o.Policy.ImageAllowed(img.Source) {
+		if !c.policy().ImageAllowed(img.Source) {
 			continue
 		}
 		if c.o.Executor.Ready(ctx, img) {
@@ -946,18 +956,22 @@ func (a *Agent) announce() {
 	}
 }
 
+// refreshLoop re-pulls ready images every image_refresh_hours. The policy may change how often,
+// or turn refreshes off, while the agent runs; while they are off it looks again each minute.
 func (a *Agent) refreshLoop(ctx context.Context) {
-	every := a.o.Policy.ImageRefresh()
-	if every <= 0 {
-		return
-	}
-	t := time.NewTicker(every)
-	defer t.Stop()
 	for {
+		every := a.policy().ImageRefresh()
+		wait := every
+		if wait <= 0 {
+			wait = time.Minute
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
+		case <-time.After(wait):
+		}
+		if every <= 0 || a.policy().ImageRefresh() <= 0 {
+			continue
 		}
 		a.mu.Lock()
 		var imgs []protocol.ImageSpec

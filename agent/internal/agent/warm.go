@@ -48,18 +48,22 @@ type vmSpec struct {
 	runner string
 	// nixStore is the host's Nix store shared into the VM, or "".
 	nixStore string
+	// res is what the VM is given. A warm VM of another size is not given to a job: the owner
+	// changed the size since it booted.
+	res executor.Resources
 }
 
 // key is the same for two specs exactly when a VM booted for one would do for the other. An
 // image is known by its source: two clouds may call one image by different names.
 func (s vmSpec) key() string {
-	return strings.Join([]string{s.image.Source, guestPlatform(s.image), strconv.FormatBool(s.isolate), s.runner, s.nixStore}, "\x00")
+	return strings.Join([]string{s.image.Source, guestPlatform(s.image), strconv.FormatBool(s.isolate), s.runner, s.nixStore,
+		fmt.Sprintf("%d/%d/%d", s.res.CPUs, s.res.MemoryMB, s.res.DiskGB)}, "\x00")
 }
 
 // vmSpec is the spec of this cloud's VMs of an image.
 func (c *cloud) vmSpec(img protocol.ImageSpec) vmSpec {
-	s := vmSpec{image: img, isolate: c.o.Policy.NetworkIsolation() && c.isolationOK}
-	if c.o.Policy.SharedRunnerEnabled() && c.o.Runner != nil {
+	s := vmSpec{image: img, isolate: c.policy().NetworkIsolation() && c.isolationOK, res: c.a.resources()}
+	if c.policy().SharedRunnerEnabled() && c.o.Runner != nil {
 		s.runner = c.o.Runner.Current(guestPlatform(img))
 	}
 	if c.o.HostNix != nil {
@@ -169,7 +173,7 @@ func (w *warmPool) start(ctx context.Context, spec vmSpec, id, slot string) (exe
 		return executor.Handle{}, err
 	}
 	opts := executor.StartOptions{
-		Resources:      w.a.o.Resources,
+		Resources:      spec.res,
 		IsolateNetwork: spec.isolate,
 		SharedDirs:     map[string]executor.SharedDir{slotShare: {Path: slot, Writable: true}},
 	}
@@ -302,7 +306,7 @@ func (w *warmPool) room(platform string, extra int) bool {
 	on, all := w.vmsOn(platform)
 	jobs := w.a.count(isVM)
 	jobsOn := w.a.count(func(as *assignment) bool { return !as.host && as.platform == platform })
-	if jobs+all+extra > w.a.o.Policy.MaxVMs {
+	if jobs+all+extra > w.a.policy().MaxVMs {
 		return false
 	}
 	lim := w.a.o.Executor.MaxVMs(protocol.ImageSpec{Platform: platform})
@@ -380,7 +384,7 @@ func (a *Agent) wanted(ctx context.Context) map[string]*want {
 		c.mu.Unlock()
 		for name, n := range asks {
 			img := images[name]
-			if n <= 0 || img.Source == "" || !c.o.Policy.ImageAllowed(img.Source) || !c.usesSlot(img) {
+			if n <= 0 || img.Source == "" || !c.policy().ImageAllowed(img.Source) || !c.usesSlot(img) {
 				continue
 			}
 			s := c.vmSpec(img)
@@ -418,7 +422,7 @@ func (a *Agent) warmMax() int {
 	}
 	for _, p := range a.o.Executor.GuestPlatforms() {
 		if l.LateShares(protocol.ImageSpec{Platform: p}) {
-			return a.o.Policy.WarmVMsMax()
+			return a.policy().WarmVMsMax()
 		}
 	}
 	return 0

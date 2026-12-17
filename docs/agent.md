@@ -196,7 +196,9 @@ as it takes. `mcc check` and `mcc status` say when a host is draining and why.
 
 This is the same however the agent was installed. The nix-darwin module starts the agent
 through a launcher in the system profile and names it in `MCC_UPGRADE_PATH`, so a system
-update that changes the agent or its policy is picked up this way and never restarts it.
+update that changes the agent is picked up this way and never restarts it. Its policy is in
+`/etc/mcc`, outside the launcher, so a system update that changes only the policy is not an
+upgrade: the running agent puts it in force within seconds (see "Changing the policy").
 Elsewhere the agent watches its own file, which the install script replaces. A rollback is
 picked up like an upgrade.
 
@@ -299,8 +301,7 @@ service, same log file, nothing to restart and nothing for macOS to ask permissi
 mcc use --installed
 ```
 
-goes back. So does the next update that changes the installed agent. After changing the
-policy file, `mcc use --installed` is also how to make the agent read it again.
+goes back. So does the next update that changes the installed agent.
 
 ## Local policy
 
@@ -311,9 +312,9 @@ The control plane cannot override these. A `start` that breaks the policy is ans
 `failed` status and the reason. `mcc policy` prints the effective policy.
 
 The agent tells the control plane what its policy is each time it connects, with every
-default filled in. It reads the policy only when it starts, so what it last said is what
-is in force. The control plane uses the report for two things and can do
-nothing else with it:
+default filled in, and again whenever its owner changes it (below), so what it last said is
+what is in force. The control plane uses the report for two things and can do nothing else
+with it:
 
 - **Not sending what would be refused.** A job goes only to a host whose policy takes its
   image, its kind of work and, for a runner, the repository or organization it registers
@@ -360,6 +361,29 @@ ignored the report would only be refused.
 | `upgrade_wait_minutes` | 360 | How long running work may hold back a switch to a newer agent that has been installed; 0 for as long as it takes. See [above](#upgrading-and-draining-a-host) |
 | `task_output` | 64 MB a run, 1 GB in all, 7 days | How much of what tasks print is kept on this host; see [below](#task-output) |
 
+### Changing the policy
+
+Edit the policy file and save it; nothing needs restarting. The agent looks at its policy
+files every five seconds, and when one changes it reads them again:
+
+- Most of the policy takes effect at once: how many VMs and how big (`max_vms`, `cpus`,
+  `memory_mb`, `disk_gb`), which images, repositories, workloads and tasks it takes,
+  `active_hours`, `host_tasks.max`, `warm_vms`, network isolation, disk and retention
+  settings, `log_level`. Work already running keeps what it was started with; the next VM is
+  made by the new policy. Each control plane is told the new policy and what the host will
+  take under it, and warm VMs of the old size are replaced.
+- What the agent sets up when it starts waits for a fresh agent: `cache_dir`, `cache_scope`,
+  `cache_max_gb`, `share_nix_store`, `xcode`, `xcode_metal_toolchain`, `preload_images`,
+  `shared_runner`, `host_tasks` other than `max`, `task_output` other than `upload`,
+  `upgrade_wait_minutes`, and declaring the first task or allowing scripts on a host that had
+  neither (output is kept only from then). The agent keeps the old values of these, logs which
+  changed, and switches to a fresh copy of itself once it is idle, as for an upgrade.
+- A policy that cannot be read, or that is not valid, is not used: the agent logs why and keeps
+  the one it has until the file is fixed.
+
+`mcc policy` prints what the file says now, which is what the agent runs under a few seconds
+after it changed.
+
 ### A host that takes tasks only
 
 To give a host to your [tasks](#tasks) and keep everything else off it, say an empty list of
@@ -382,7 +406,7 @@ The agent reports the empty list, and the control plane reads it as it is meant:
 can stay in a pool that runs GitHub Actions jobs, and is given none of them and no warm VMs
 for them, only the pool's tasks. `mcc host show HOST` says "declared tasks only". The agent
 still refuses a GitHub job sent to it by a control plane that ignored the report. To take GitHub
-jobs again, remove the line, or list `"github-runner"`, and restart the agent.
+jobs again, remove the line, or list `"github-runner"`.
 
 `"max_vms": 0` is not a way to say this: it keeps every VM off the host, tasks in VMs
 included, and still lets GitHub jobs run on the host itself where `host_tasks` allows them.

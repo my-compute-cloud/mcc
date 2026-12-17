@@ -5,7 +5,7 @@
   "description": "Messages exchanged over the agent WebSocket. Every message carries type, v (protocol version) and id. Generated types: protocol/gen/messages.ts and agent/internal/protocol/messages.go (run `bun run protocol:gen`).",
   "x-protocol-versions": [1],
   "x-directions": {
-    "agent": ["hello", "capacity", "status", "heartbeat", "output"],
+    "agent": ["hello", "capacity", "policy", "status", "heartbeat", "output"],
     "server": ["challenge", "welcome", "reject", "start", "stop", "config", "attach", "detach"]
   },
   "$defs": {
@@ -147,9 +147,18 @@
         "platform": { "$ref": "#/$defs/Platform" },
         "signature": { "type": "string", "description": "base64 Ed25519 signature over \"mcc-hello\\n\" + nonce + \"\\n\" + host_id" },
         "assignments": { "type": "array", "items": { "$ref": "#/$defs/AssignmentReport" } },
-        "policy": { "$ref": "#/$defs/HostPolicy", "description": "The policy the agent is running under. It reads its policy when it starts, so this is current for as long as the connection lasts. Absent from agents that do not report it" }
+        "policy": { "$ref": "#/$defs/HostPolicy", "description": "The policy the agent is running under. A policy message replaces it when the owner changes it while the agent runs. Absent from agents that do not report it" }
       },
       "required": ["host_id", "agent_version", "versions", "platform", "signature", "assignments"]
+    },
+    "Policy": {
+      "type": "object",
+      "x-message": "policy",
+      "description": "The policy the agent runs under now, sent when its owner changed it after the agent said hello. It replaces the one in hello.",
+      "properties": {
+        "policy": { "$ref": "#/$defs/HostPolicy" }
+      },
+      "required": ["policy"]
     },
     "Capacity": {
       "type": "object",

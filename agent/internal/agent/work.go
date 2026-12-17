@@ -321,7 +321,7 @@ func (c *cloud) policyCheck(m protocol.Start) (reason, code string) {
 	if m.Isolation == protocol.IsolationHost {
 		return c.hostPolicyCheck(m)
 	}
-	p := c.o.Policy
+	p := c.policy()
 	if !p.Active(c.o.Now()) {
 		return "outside active hours", codeRefusedCapacity
 	}
@@ -387,7 +387,7 @@ func (c *cloud) policyCheck(m protocol.Start) (reason, code string) {
 // hostPolicyCheck is policyCheck for work that runs on the host itself. Such work is not
 // isolated from the host, so each thing it needs is something the owner said yes to.
 func (c *cloud) hostPolicyCheck(m protocol.Start) (reason, code string) {
-	p := c.o.Policy
+	p := c.policy()
 	if c.o.HostExecutor == nil || !p.HostTasks.Enabled {
 		return "this host does not run work without a VM (host_tasks in its policy)", codeRefusedPolicy
 	}
@@ -448,7 +448,7 @@ func (c *cloud) hostPolicyCheck(m protocol.Start) (reason, code string) {
 // and whether it reads input is the owner's policy alone. Room for it is the caller's to
 // check: a VM slot or a host slot.
 func (c *cloud) taskPolicyCheck(w protocol.Workload) (reason, code string) {
-	spec, ok := c.o.Policy.Tasks[w.Task]
+	spec, ok := c.policy().Tasks[w.Task]
 	if !ok {
 		return fmt.Sprintf("task %q is not declared in this host's policy", w.Task), codeRefusedPolicy
 	}
@@ -575,7 +575,7 @@ func (c *cloud) taskOutcome(as *assignment, ran bool) (string, int) {
 // executeTask runs a declared task on the host itself, in a directory made for it and gone
 // afterwards. The run ends at the sooner of the owner's time limit and the request's.
 func (c *cloud) executeTask(ctx context.Context, as *assignment, m protocol.Start, lg *slog.Logger) (bool, string) {
-	spec := c.o.Policy.Tasks[m.Workload.Task]
+	spec := c.policy().Tasks[m.Workload.Task]
 	hooks, err := c.prepareTask(ctx, m, spec, lg)
 	started, ran := false, false
 	// Registered first, so it runs last: after the task's directory has gone.
@@ -652,7 +652,7 @@ func (c *cloud) runToExit(ctx context.Context, as *assignment, m protocol.Start,
 		}
 		kept.Close(exitCode, code)
 		// Kept by the control plane too, if the tenant's plan asks and this host's owner agrees.
-		if m.Workload.StoreOutput && c.o.Policy.TaskOutput.Upload && m.Workload.TaskID != "" {
+		if m.Workload.StoreOutput && c.policy().TaskOutput.Upload && m.Workload.TaskID != "" {
 			c.wg.Add(1)
 			go func() {
 				defer c.wg.Done()
@@ -853,7 +853,7 @@ func (c *cloud) runAssignment(ctx context.Context, as *assignment, m protocol.St
 		lg = lg.With("image", m.Image.Name)
 	}
 	c.setState(as.id, protocol.AgentAssignmentStateStarting, "")
-	if c.o.Policy.StayAwakeEnabled() {
+	if c.policy().StayAwakeEnabled() {
 		c.awake.Acquire()
 		defer c.awake.Release()
 	}
@@ -885,7 +885,7 @@ func (c *cloud) executeOnHost(ctx context.Context, as *assignment, m protocol.St
 		return false, "this host has no Actions runner yet"
 	}
 	opts := executor.StartOptions{SharedDirs: map[string]executor.SharedDir{runnerShare: {Path: runner}}}
-	if c.o.Policy.HostTasks.Persistent() {
+	if c.policy().HostTasks.Persistent() {
 		// The runner is new for every job; only its work folder is kept, for the repository or
 		// organization the runner registers with and no one else. Downloaded actions and
 		// temporary files are not kept: the next job would run a cached action as it found it.
@@ -952,8 +952,8 @@ func (c *cloud) execute(ctx context.Context, as *assignment, m protocol.Start, l
 		return c.executeInSlot(ctx, as, m, lg)
 	}
 	opts := executor.StartOptions{
-		Resources:      c.o.Resources,
-		IsolateNetwork: c.o.Policy.NetworkIsolation() && c.isolationOK,
+		Resources:      c.a.resources(),
+		IsolateNetwork: c.policy().NetworkIsolation() && c.isolationOK,
 	}
 	opts.SharedDirs = map[string]executor.SharedDir{}
 	opts.Stage = as.tl.stage
@@ -964,7 +964,7 @@ func (c *cloud) execute(ctx context.Context, as *assignment, m protocol.Start, l
 	hooks := &taskHooks{}
 	taskCache := ""
 	if m.Workload.Kind == workloadTask {
-		spec = c.o.Policy.Tasks[m.Workload.Task]
+		spec = c.policy().Tasks[m.Workload.Task]
 		var err error
 		hooks, err = c.prepareTask(ctx, m, spec, lg)
 		started, ran := false, false
@@ -988,7 +988,7 @@ func (c *cloud) execute(ctx context.Context, as *assignment, m protocol.Start, l
 			taskCache = guestTaskCache(guestPlatform(m.Image))
 		}
 	}
-	if runner && c.o.Policy.SharedRunnerEnabled() && c.o.Runner != nil {
+	if runner && c.policy().SharedRunnerEnabled() && c.o.Runner != nil {
 		if dir := c.o.Runner.Current(guestPlatform(m.Image)); dir != "" {
 			opts.SharedDirs[runnerShare] = executor.SharedDir{Path: dir}
 		}
@@ -1051,7 +1051,7 @@ func (c *cloud) execute(ctx context.Context, as *assignment, m protocol.Start, l
 	}
 	if !runner {
 		return c.runToExit(ctx, as, m, lg, c.o.Executor, h,
-			executor.Command{Script: scriptEntry, Stdin: strings.NewReader(m.Workload.Script)}, c.o.Policy.ScriptTimeout(), true)
+			executor.Command{Script: scriptEntry, Stdin: strings.NewReader(m.Workload.Script)}, c.policy().ScriptTimeout(), true)
 	}
 	return c.runRunner(ctx, as, m, lg, c.o.Executor, h, entryScript(m.Image), nil, stageRunnerCopy, true)
 }

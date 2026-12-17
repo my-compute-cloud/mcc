@@ -103,12 +103,10 @@ type SlotReport struct {
 
 func daysOf(d time.Duration) float64 { return d.Hours() / 24 }
 
-// retentionLoop makes a pass every retention.every_hours until ctx ends.
+// retentionLoop makes a pass every retention.every_hours until ctx ends. The policy may change
+// how often, or turn passes off, while the agent runs; while they are off it looks again each
+// minute.
 func (a *Agent) retentionLoop(ctx context.Context) {
-	every := a.o.Policy.Retention.Every()
-	if every <= 0 {
-		return
-	}
 	first := a.o.RetentionFirstAfter
 	if first == 0 {
 		first = retentionFirstAfter
@@ -121,6 +119,11 @@ func (a *Agent) retentionLoop(ctx context.Context) {
 			return
 		case <-wait.C:
 		}
+		every := a.policy().Retention.Every()
+		if every <= 0 {
+			wait.Reset(time.Minute)
+			continue
+		}
 		r := a.Retain(ctx)
 		if err := a.writeRetentionReport(r); err != nil {
 			a.log.Warn("writing the retention report failed", "err", err)
@@ -131,7 +134,7 @@ func (a *Agent) retentionLoop(ctx context.Context) {
 
 // Retain makes one pass and says what it did.
 func (a *Agent) Retain(ctx context.Context) RetentionReport {
-	p := a.o.Policy.Retention
+	p := a.policy().Retention
 	host, _ := os.Hostname()
 	r := RetentionReport{
 		Version: 1, Host: host, Agent: Version, Started: a.o.Now(),
@@ -142,7 +145,7 @@ func (a *Agent) Retain(ctx context.Context) RetentionReport {
 			SccacheUnusedDays:      daysOf(p.SccacheUnusedFor()),
 			ActionsCacheUnusedDays: daysOf(p.ActionsCacheUnusedFor()),
 			NixUnusedDays:          daysOf(p.NixUnusedFor()),
-			CacheMaxBytes:          int64(a.o.Policy.CacheMaxGB) << 30,
+			CacheMaxBytes:          int64(a.policy().CacheMaxGB) << 30,
 			BaseUnusedDays:         daysOf(p.BaseUnusedFor()),
 			OwnerVMs:               append([]string{}, p.OwnerVMs...),
 			OwnerVMUnusedDays:      daysOf(p.OwnerVMUnusedFor()),
@@ -198,7 +201,7 @@ func (a *Agent) Retain(ctx context.Context) RetentionReport {
 // vmRetention is what the executor must keep: every VM of work that has not ended, every warm
 // VM's, and the bases of every image a cloud names.
 func (a *Agent) vmRetention(ctx context.Context) executor.VMRetention {
-	p := a.o.Policy.Retention
+	p := a.policy().Retention
 	r := executor.VMRetention{
 		Held:             a.workHolds,
 		BaseUnusedFor:    p.BaseUnusedFor(),
@@ -296,7 +299,7 @@ func treeSize(path string) int64 {
 // writeRetentionReport writes a pass's report as latest.json in the report directory, and as
 // a file of its own named by when the pass started, keeping the last reportsKept of those.
 func (a *Agent) writeRetentionReport(r RetentionReport) error {
-	dir, err := a.o.Policy.Retention.Reports()
+	dir, err := a.policy().Retention.Reports()
 	if err != nil {
 		return err
 	}

@@ -192,7 +192,7 @@ func use(args []string) error {
 		req["path"], req["argv"] = path, argv
 		what = path
 	} else if *debug {
-		return errors.New("the installed agent logs what its policy says: set \"log_level\": \"debug\" there, then `mcc use --installed`")
+		return errors.New("the installed agent logs what its policy says: set \"log_level\": \"debug\" there; the running agent reads a changed policy within seconds")
 	}
 	ctx, stop := interruptible()
 	defer stop()

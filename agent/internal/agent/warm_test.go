@@ -356,3 +356,24 @@ func TestAHostThatCannotFillASlotLaterSaysItKeepsNoWarmVMs(t *testing.T) {
 		t.Fatalf("the host said it keeps up to %d warm VMs", got)
 	}
 }
+
+func TestAWarmVMOfTheOldSizeIsReplacedWhenTheOwnerChangesIt(t *testing.T) {
+	w := startWarmHost(t, config.DefaultPolicy())
+	w.askWarm(1)
+	w.warmFor(t, true)
+	old := warmIDs(w.f)[0]
+
+	big := executor.Resources{CPUs: 8, MemoryMB: 20480}
+	p := config.DefaultPolicy()
+	p.CPUs, p.MemoryMB = big.CPUs, big.MemoryMB
+	w.a.ApplyPolicy(PolicyChange{Machine: p, Clouds: map[string]config.Policy{config.DefaultCloud: p}, Resources: big})
+	waitFor(t, "the warm VM of the old size stopped and one of the new size booted", func() bool {
+		_, stopped := w.f.Snapshot()
+		ids := warmIDs(w.f)
+		if !slices.Contains(stopped, old) || len(ids) < 2 {
+			return false
+		}
+		_, _, opts := w.f.Given(ids[len(ids)-1])
+		return opts.Resources == big
+	})
+}
