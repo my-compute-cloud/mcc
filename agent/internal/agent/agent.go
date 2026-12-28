@@ -217,14 +217,16 @@ type cloud struct {
 	isolationOK bool
 
 	assignments map[string]*assignment
-	images      map[string]protocol.ImageSpec // by name, as configured by the control plane
-	pooled      map[string]bool               // image name -> a pool of this host is set to it
-	warm        map[string]int                // image name -> this host's share of its warm VMs
-	ready       map[string]bool               // image name -> prepared
-	configured  bool                          // the control plane has said which images it names
-	conn        *websocket.Conn
-	connCtx     context.Context
-	streams     streams
+	// ended is work whose final state was sent, kept to be told again for a while (ended.go).
+	ended      map[string]*endedWork
+	images     map[string]protocol.ImageSpec // by name, as configured by the control plane
+	pooled     map[string]bool               // image name -> a pool of this host is set to it
+	warm       map[string]int                // image name -> this host's share of its warm VMs
+	ready      map[string]bool               // image name -> prepared
+	configured bool                          // the control plane has said which images it names
+	conn       *websocket.Conn
+	connCtx    context.Context
+	streams    streams
 	// capacity is held from reading what the host has to sending it, so that the control plane,
 	// which keeps the last capacity it is told, is never told an older one last.
 	capacity sync.Mutex
@@ -295,6 +297,7 @@ func New(o Options) *Agent {
 			a: a, name: e.Name, o: co, log: log,
 			mu: &a.mu, wg: &a.wg, awake: a.awake, isolationOK: a.isolationOK,
 			assignments: map[string]*assignment{},
+			ended:       map[string]*endedWork{},
 			images:      map[string]protocol.ImageSpec{},
 			ready:       map[string]bool{},
 			tailnetWake: make(chan struct{}, 1),
@@ -450,6 +453,7 @@ func (c *cloud) session(ctx context.Context) error {
 	if err := readTyped(sctx, conn, protocol.TypeChallenge, &ch); err != nil {
 		return err
 	}
+	reports := c.reports()
 	hello := protocol.Hello{
 		Type:         protocol.TypeHello,
 		HostID:       c.o.HostID,
@@ -457,7 +461,7 @@ func (c *cloud) session(ctx context.Context) error {
 		Versions:     protocol.Versions,
 		Platform:     protocol.Platform{OS: runtime.GOOS, Arch: runtime.GOARCH},
 		Signature:    c.o.Identity.SignHello(ch.Nonce, c.o.HostID),
-		Assignments:  c.reports(),
+		Assignments:  reports,
 		// The policy is read when the agent starts and a change to it restarts the agent, so
 		// what each connection opens with is the policy in force. Each cloud is told the policy
 		// that governs its own work here, and nothing of what another cloud may do.
@@ -487,13 +491,12 @@ func (c *cloud) session(ctx context.Context) error {
 
 	c.mu.Lock()
 	c.conn, c.connCtx = conn, sctx
-	// The terminal states we just sent in hello have been delivered.
-	for id, as := range c.assignments {
-		if isTerminal(as.state) {
-			delete(c.assignments, id)
-		}
-	}
 	c.mu.Unlock()
+	// The terminal states we just sent in hello have been delivered. Work that ended since hello
+	// was written is not among them: hello said it was running, and there was no connection to
+	// send its final status on.
+	c.toldEnded(reports)
+	c.sendEnded()
 	defer func() {
 		c.mu.Lock()
 		c.conn = nil
@@ -577,8 +580,11 @@ func (c *cloud) heartbeat(ctx context.Context, every time.Duration) {
 				measured = time.Now()
 				beat.Usage = nodeUsage(usageVolume{"data", c.o.DataDir}, usageVolume{"cache", c.o.CacheDir})
 				beat.Usage.Work = c.workSamples()
+				beat.Has.Assignments = c.reports()
 			}
-			c.send(beat)
+			if c.send(beat) {
+				c.toldEnded(beat.Has.Assignments)
+			}
 			// Re-announce capacity when active hours start or end.
 			if active := c.policy().Active(c.o.Now()); active != lastActive {
 				lastActive = active
@@ -663,12 +669,18 @@ func isTerminal(s protocol.AgentAssignmentState) bool {
 	return s == protocol.AgentAssignmentStateFinished || s == protocol.AgentAssignmentStateFailed
 }
 
+// reports is every assignment of this cloud's the agent has, and those that ended lately.
 func (c *cloud) reports() []protocol.AssignmentReport {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	out := make([]protocol.AssignmentReport, 0, len(c.assignments))
+	out := make([]protocol.AssignmentReport, 0, len(c.assignments)+len(c.ended))
 	for _, as := range c.assignments {
-		out = append(out, protocol.AssignmentReport{AssignmentID: as.id, State: as.state, Reason: as.reason, Code: as.code, ExitCode: as.exitCode})
+		out = append(out, as.report())
+	}
+	for id, e := range c.ended {
+		if c.assignments[id] == nil {
+			out = append(out, e.report)
+		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].AssignmentID < out[j].AssignmentID })
 	return out
@@ -682,6 +694,20 @@ func (c *cloud) setState(id string, s protocol.AgentAssignmentState, reason stri
 		return
 	}
 	as.state, as.reason = s, reason
+	c.mu.Unlock()
+	c.sendState(id)
+}
+
+// sendState sends an assignment's state as it is now. One that has ended is kept until that
+// has been sent, here or in a hello or a heartbeat.
+func (c *cloud) sendState(id string) {
+	c.mu.Lock()
+	as := c.assignments[id]
+	if as == nil {
+		c.mu.Unlock()
+		return
+	}
+	s, reason := as.state, as.reason
 	st := &protocol.Status{Type: protocol.TypeStatus, AssignmentID: id, State: s, Reason: reason}
 	if isTerminal(s) {
 		st.Code, st.ExitCode = as.code, as.exitCode
@@ -698,9 +724,9 @@ func (c *cloud) setState(id string, s protocol.AgentAssignmentState, reason stri
 	if isTerminal(s) {
 		c.mu.Lock()
 		if delivered {
-			delete(c.assignments, id)
+			c.endedLocked(as)
 		} else {
-			as.cancel = nil // keep it until a hello reports it
+			as.cancel = nil // keep it until it has been told
 		}
 		c.mu.Unlock()
 		// What this cloud gave back, another may now have.

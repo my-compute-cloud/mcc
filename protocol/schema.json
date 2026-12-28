@@ -35,6 +35,14 @@
       },
       "required": ["assignment_id", "state"]
     },
+    "AssignmentList": {
+      "type": "object",
+      "description": "All the assignments the agent has: none is an empty list, where an agent that does not say leaves the whole object out.",
+      "properties": {
+        "assignments": { "type": "array", "items": { "$ref": "#/$defs/AssignmentReport" }, "description": "Every assignment that has not ended, and for a while those that have, in case their final status was not recorded" }
+      },
+      "required": ["assignments"]
+    },
     "ImageSpec": {
       "type": "object",
       "description": "An image the agent may prepare and run.",
@@ -329,7 +337,8 @@
       "type": "object",
       "x-message": "heartbeat",
       "properties": {
-        "usage": { "$ref": "#/$defs/NodeUsage", "description": "How busy and how full the machine is. Sent with the first heartbeat of a connection and about once a minute after; empty in the others and from agents that do not measure it" }
+        "usage": { "$ref": "#/$defs/NodeUsage", "description": "How busy and how full the machine is. Sent with the first heartbeat of a connection and about once a minute after; empty in the others and from agents that do not measure it" },
+        "has": { "$ref": "#/$defs/AssignmentList", "description": "What the agent has now for this cloud, sent with usage. An active assignment that it no longer lists is over. Absent from the other heartbeats and from agents that do not say" }
       }
     },
 

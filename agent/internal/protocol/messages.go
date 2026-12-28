@@ -54,6 +54,12 @@ type AssignmentReport struct {
 	ExitCode int `json:"exit_code,omitempty"`
 }
 
+// AssignmentList: All the assignments the agent has: none is an empty list, where an agent that does not say leaves the whole object out.
+type AssignmentList struct {
+	// Every assignment that has not ended, and for a while those that have, in case their final status was not recorded
+	Assignments []AssignmentReport `json:"assignments"`
+}
+
 // ImageSpec: An image the agent may prepare and run.
 type ImageSpec struct {
 	// Stable image name within the tenant
@@ -388,6 +394,8 @@ type Heartbeat struct {
 	ID   string `json:"id"`
 	// How busy and how full the machine is. Sent with the first heartbeat of a connection and about once a minute after; empty in the others and from agents that do not measure it
 	Usage NodeUsage `json:"usage,omitzero"`
+	// What the agent has now for this cloud, sent with usage. An active assignment that it no longer lists is over. Absent from the other heartbeats and from agents that do not say
+	Has AssignmentList `json:"has,omitzero"`
 }
 
 // Challenge: Sent by the control plane as soon as the socket opens.

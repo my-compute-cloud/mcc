@@ -43,6 +43,8 @@ type controlPlane struct {
 	// away, while set, turns the agent away before it can connect, as an unreachable control
 	// plane would.
 	away atomic.Bool
+	// beforeWelcome, if set, is called with each hello before it is answered.
+	beforeWelcome atomic.Pointer[func(protocol.Hello)]
 }
 
 func newControlPlane(t *testing.T, id *identity.Identity) *controlPlane {
@@ -71,6 +73,9 @@ func newControlPlane(t *testing.T, id *identity.Identity) *controlPlane {
 			cp.write(c, map[string]any{"type": "reject", "reason": "authentication failed", "upgrade_required": false})
 			c.Close(4003, "auth")
 			return
+		}
+		if f := cp.beforeWelcome.Load(); f != nil {
+			(*f)(h)
 		}
 		cp.write(c, map[string]any{
 			"type": "welcome", "version": 1, "tenant_id": "t1", "heartbeat_interval_seconds": 1,
@@ -347,10 +352,11 @@ func TestStatusSurvivesDisconnect(t *testing.T) {
 	if len(h.Assignments) != 1 || h.Assignments[0].AssignmentID != "d1" || h.Assignments[0].State != protocol.AgentAssignmentStateFinished {
 		t.Fatalf("hello after reconnect: %+v", h)
 	}
-	// Once delivered it is forgotten.
+	// It is no longer work in hand, but is told again in case it was not recorded.
+	waitFor(t, "the agent to be idle", a.Idle)
 	cp.dropConnection()
-	if h := <-cp.hellos; len(h.Assignments) != 0 {
-		t.Fatalf("finished assignment reported twice: %+v", h)
+	if h := <-cp.hellos; len(h.Assignments) != 1 || h.Assignments[0].State != protocol.AgentAssignmentStateFinished {
+		t.Fatalf("second hello after reconnect: %+v", h)
 	}
 }
 
