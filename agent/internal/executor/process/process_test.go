@@ -229,3 +229,59 @@ func TestAKeptDirectoryOutlivesTheWorkAndIsNeverSharedAtOnce(t *testing.T) {
 		_ = p.Stop(context.Background(), executor.Handle{AssignmentID: "bad"})
 	}
 }
+
+func TestWorkIsWarnedAloneAndAsItsOwnAccount(t *testing.T) {
+	for _, user := range []string{"", "ci"} {
+		t.Run("user "+user, func(t *testing.T) {
+			p := newProcess(t)
+			if user != "" {
+				// A sudo that changes no account but, like the real one, stays as the parent of
+				// what it runs, so that its process is not the work's.
+				bin := t.TempDir()
+				// Never what Stop does to a dedicated account: here that would be whoever runs the test.
+				stub := "#!/bin/bash\ncase \"$*\" in *'kill -9 -1'*) exit 1;; esac\nwhile [ \"$1\" != -- ]; do shift; done; shift\ntrap 'echo sudo told' TERM\n\"$@\" & wait $!\n"
+				if err := os.WriteFile(filepath.Join(bin, "sudo"), []byte(stub), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+				p.User = user
+				if err := os.MkdirAll(p.Dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h := start(t, p, "w1", executor.StartOptions{})
+			if err := p.Warn(context.Background(), h); err == nil {
+				t.Error("warned work that is not running")
+			}
+			ready := filepath.Join(t.TempDir(), "ready")
+			var out strings.Builder
+			type result struct {
+				code int
+				err  error
+			}
+			done := make(chan result, 1)
+			go func() {
+				code, err := p.Exec(context.Background(), h, executor.Command{Output: &out, Script: `(trap 'echo child told; exit' TERM; while :; do sleep 0.05; done) & child=$!
+trap 'echo told; ls -A; kill -9 $child; exit 7' TERM; touch "` + ready + `"; wait`})
+				done <- result{code, err}
+			}()
+			waitFor(t, func() bool { _, err := os.Stat(ready); return err == nil })
+			if err := p.Warn(context.Background(), h); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case r := <-done:
+				if r.code != 7 || r.err != nil {
+					t.Errorf("exit %d, %v", r.code, r.err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the work was not told")
+			}
+			if out.String() != "told\n" {
+				t.Errorf("the work said %q", out.String())
+			}
+			// Only the work's own: with an account, Stop also ends all else that runs as it.
+			_ = p.remove(context.Background(), pidPath(filepath.Join(p.Dir, h.Name)))
+		})
+	}
+}

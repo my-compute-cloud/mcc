@@ -188,12 +188,16 @@ func (t *taskHooks) finish(started bool, outcome string, exitCode int) {
 // files is the shell's word for where the task finds the hand-off directory, or "" if the
 // task has no hooks. Parameters are not secrets and are named here; what the prepare hook
 // printed is read from a file, so that it is never an argument on the host. cache is what the
-// shell does about the run's cache, last, so that it finds what a hook set.
-func taskEntry(spec config.Task, env []string, files, cache string) string {
+// shell does about the run's cache, after the environment, so that it finds what a hook set.
+// save is the time the run has between its warning and its limit (savewindow.go), if any.
+func taskEntry(spec config.Task, env []string, files, cache string, save time.Duration) string {
 	var b strings.Builder
 	if files != "" {
 		fmt.Fprintf(&b, "MCC_TASK_FILES=%s\nexport MCC_TASK_FILES\n", files)
 		fmt.Fprintf(&b, "if [ -r \"$MCC_TASK_FILES/%s\" ]; then . \"$MCC_TASK_FILES/%s\"; fi\n", taskEnvFile, taskEnvFile)
+	}
+	if save > 0 {
+		env = append(env, fmt.Sprintf("MCC_SAVE_SECONDS=%d", int(save/time.Second)))
 	}
 	for _, kv := range env {
 		k, v, _ := strings.Cut(kv, "=")

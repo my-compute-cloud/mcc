@@ -983,6 +983,7 @@ command. Where a task runs is the pool's to say, as for any other work
 | `command` | required | The program, by its full path, and its arguments. It is run as written; no shell reads it, so `$HOME` or `;` in an argument is just text |
 | `params` | none | The parameters a request may set, each with a pattern its value must match from start to end. A request that sets any other parameter is refused. A request may leave one out |
 | `timeout_seconds` | 3600 | The longest a run may last. A request can ask for less, not more |
+| `save_seconds` | 0, no warning | How long before the limit a run is told to save its work and exit ([below](#saving-work-before-the-time-limit)). At most half of `timeout_seconds` |
 | `max_concurrent` | no limit of its own | Runs of this task at once. `host_tasks.max` still limits everything on the host together |
 | `stdin` | `false` | Let a request give the task input, which it reads on its standard input. Without it a request with input is refused |
 | `prepare` | none | A program this host runs before each run, to hand the task what a caller must not choose ([hooks](#hooks-around-a-task)) |
@@ -1011,12 +1012,45 @@ anything about the hooks. A run ends in one of these ways:
 |---|---|
 | The command exits | `finished`, with its exit code |
 | It runs past its time limit | `failed`, code `timeout`; the agent kills it |
+| It is [warned](#saving-work-before-the-time-limit) and the signal ends it | `failed`, code `timeout` |
 | It is cancelled, or the agent shuts down | `failed`, code `stopped` |
 | The task is not in the policy, or a parameter is not allowed | `failed`, code `refused_policy`; nothing runs |
 | No free slot, or `max_concurrent` reached | `failed`, code `refused_capacity`; nothing runs |
 | The request has input and the task has no `stdin` | `failed`, code `refused_policy`; nothing runs |
 | It is asked for on the host itself and the host has no `host_tasks` | `failed`, code `refused_policy`; nothing runs |
 | `prepare` fails, prints something that is not `KEY=value`, or runs past its limit | `failed`; nothing runs |
+
+### Saving work before the time limit
+
+At its time limit a run is killed: on the host its processes get SIGTERM and ten seconds, and
+a VM is deleted with everything in it. `save_seconds` keeps the end of the limit for saving:
+
+```json
+"agent": {
+  "command": ["/usr/local/bin/run-agent"],
+  "timeout_seconds": 18000,
+  "save_seconds": 600
+}
+```
+
+This run is sent SIGTERM after 4 hours and 50 minutes and has 10 minutes to push a branch,
+upload a session or write to `$MCC_TASK_FILES`. It works the same in a VM and on the host.
+
+- **Only the command itself gets the signal**, not the processes it started. It decides
+  whether they go on, and must stop them itself: a run is over only once nothing it started
+  still holds its output, so one left running makes it a `timeout`, though what was saved stays
+  saved.
+- **The command must handle SIGTERM.** One that does not is ended by it, `save_seconds` early
+  and with nothing saved, so leave this out until yours does. A shell script handles it with
+  `trap`, but bash runs a trap only once the program it is waiting for ends: start that
+  program with `&` and `wait` for it.
+- **The run ends as it chooses to.** If it exits by itself it is `finished` with its exit code,
+  even though it was cut short, so give "stopped to save" a code of its own if your caller
+  needs to know. If it is still going at the limit it is killed, as without the warning.
+- `MCC_SAVE_SECONDS` tells the command how long it has from the signal. A request with a
+  shorter limit gets at most half of that limit for saving.
+
+A run that is cancelled is not given this time, and neither is a [script](#scripts-in-vms).
 
 ### Where a task runs
 

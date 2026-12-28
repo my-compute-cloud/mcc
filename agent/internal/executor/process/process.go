@@ -222,7 +222,7 @@ func (p *Process) Exec(ctx context.Context, h executor.Handle, c executor.Comman
 		// A login shell, so the work has that account's own environment. What it is given on
 		// top goes through env, since sudo does not pass the agent's environment on.
 		args := append([]string{"env"}, env...)
-		args = append(args, "bash", "-lc", `cd "$`+JobDirEnv+`" && exec bash -c "$0"`, c.Script)
+		args = append(args, "bash", "-lc", `echo $$ > "$1"; cd "$`+JobDirEnv+`" && exec bash -c "$0"`, c.Script, pidPath(j.dir))
 		cmd = p.asUser(context.Background(), args...)
 	} else {
 		cmd = exec.Command("bash", "-c", c.Script)
@@ -304,6 +304,31 @@ func (p *Process) signal(pid int, sig syscall.Signal) {
 	_ = p.asUser(context.Background(), "bash", "-c", fmt.Sprintf("kill -%d -- -%d", int(sig), pid)).Run()
 }
 
+// pidPath is where work that runs as another account writes the id of its first process, which
+// is a child of the sudo this agent started. It is beside the work's directory, not in it,
+// so that the work finds its directory empty.
+func pidPath(dir string) string { return dir + ".pid" }
+
+// Warn sends SIGTERM to the work's first process alone. What that process started is left to
+// it: a command that saves its work may need its children for that.
+func (p *Process) Warn(ctx context.Context, h executor.Handle) error {
+	p.mu.Lock()
+	var cmd *exec.Cmd
+	dir := ""
+	if j := p.jobs[h.AssignmentID]; j != nil {
+		cmd, dir = j.cmd, j.dir
+	}
+	p.mu.Unlock()
+	if cmd == nil {
+		return fmt.Errorf("nothing is running for %s", h.AssignmentID)
+	}
+	if p.User == "" {
+		return cmd.Process.Signal(syscall.SIGTERM)
+	}
+	// Read and signalled as the work's account, which could signal its own processes anyway.
+	return p.run(ctx, "bash", "-c", `kill -TERM "$(cat "$0")"`, pidPath(dir))
+}
+
 // Stop ends whatever the work left running and deletes its directory.
 func (p *Process) Stop(ctx context.Context, h executor.Handle) error {
 	// Start refused such an id, so there is nothing of ours under it, and its state file's
@@ -348,6 +373,11 @@ func (p *Process) Stop(ctx context.Context, h executor.Handle) error {
 	if dir != "" && filepath.Dir(dir) == filepath.Clean(p.Dir) {
 		if rerr := p.remove(ctx, dir); rerr != nil && err == nil {
 			err = rerr
+		}
+		if p.User != "" {
+			if rerr := p.remove(ctx, pidPath(dir)); rerr != nil && err == nil {
+				err = rerr
+			}
 		}
 	}
 	if rmErr := os.Remove(p.statePath(h.AssignmentID)); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) && err == nil {

@@ -322,6 +322,11 @@ type Task struct {
 	Params map[string]string `json:"params"`
 	// TimeoutSeconds is the longest it may run. Zero means an hour.
 	TimeoutSeconds int `json:"timeout_seconds"`
+	// SaveSeconds is how long before its time limit a run is told that the limit is near, with
+	// SIGTERM to the command itself, so that it can save its work and exit. The time is part of
+	// the limit, not added to it. Zero, the default, tells it nothing: a command that does not
+	// handle SIGTERM would only end sooner.
+	SaveSeconds int `json:"save_seconds"`
 	// MaxConcurrent is how many runs of it there may be at once. Zero means as many as the
 	// host's slots allow: its VM slots through a pool with an image, host_tasks.max otherwise.
 	MaxConcurrent int `json:"max_concurrent"`
@@ -450,6 +455,12 @@ func (t Task) Timeout() time.Duration {
 	return time.Duration(t.TimeoutSeconds) * time.Second
 }
 
+// Save is how much of a run's limit is kept for saving its work: SaveSeconds, or half of a
+// limit that a request made too short for that.
+func (t Task) Save(limit time.Duration) time.Duration {
+	return min(time.Duration(t.SaveSeconds)*time.Second, limit/2)
+}
+
 var (
 	taskName  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 	paramName = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,39}$`)
@@ -514,6 +525,12 @@ func (p Policy) validateTasks() error {
 		}
 		if t.TimeoutSeconds < 0 || t.MaxConcurrent < 0 {
 			return fmt.Errorf("policy: tasks.%s: timeout_seconds and max_concurrent must not be negative", name)
+		}
+		if t.SaveSeconds < 0 {
+			return fmt.Errorf("policy: tasks.%s.save_seconds must not be negative", name)
+		}
+		if time.Duration(t.SaveSeconds)*time.Second > t.Timeout()/2 {
+			return fmt.Errorf("policy: tasks.%s.save_seconds must be at most half of its time limit of %s", name, t.Timeout())
 		}
 		if c := t.Cache; c != nil {
 			if p.CacheDir == "" {

@@ -489,7 +489,7 @@ func taskParams(list []protocol.TaskParam) (map[string]string, error) {
 // environment, reading the request's input if it has any. files is where the task finds the
 // hand-off directory, as the shell reads it, and cache what the entry command does about the
 // run's cache, or "" for a run without one.
-func taskCommand(m protocol.Workload, spec config.Task, hooks *taskHooks, files, cache string) executor.Command {
+func taskCommand(m protocol.Workload, spec config.Task, hooks *taskHooks, files, cache string, limits runLimits) executor.Command {
 	params, _ := taskParams(m.Params)
 	env := []string{"MCC_TASK=" + m.Task}
 	for k, v := range params {
@@ -499,7 +499,7 @@ func taskCommand(m protocol.Workload, spec config.Task, hooks *taskHooks, files,
 	if hooks.dir == "" {
 		files = ""
 	}
-	cmd := executor.Command{Script: taskEntry(spec, env, files, cache)}
+	cmd := executor.Command{Script: taskEntry(spec, env, files, cache, limits.save)}
 	if m.StdinBase64 != "" {
 		// Checked when the start was admitted.
 		input, _ := base64.StdEncoding.Strict().DecodeString(m.StdinBase64)
@@ -615,18 +615,16 @@ func (c *cloud) executeTask(ctx context.Context, as *assignment, m protocol.Star
 
 	started = true
 	var reason string
-	ran, reason = c.runToExit(ctx, as, m, lg, ex, h, taskCommand(m.Workload, spec, hooks, `"$`+process.JobDirEnv+`/`+taskShare+`"`, cache), spec.Timeout(), false)
+	limits := taskLimits(spec, m.Workload)
+	ran, reason = c.runToExit(ctx, as, m, lg, ex, h, taskCommand(m.Workload, spec, hooks, `"$`+process.JobDirEnv+`/`+taskShare+`"`, cache, limits), limits, false)
 	return ran, reason
 }
 
 // runToExit runs a task's or a script's command where the executor has made room for it, until
-// it exits, is stopped, or reaches the sooner of the owner's time limit and the request's. guest
-// is true when that is a VM, whose disk it then watches (guestdisk.go).
-func (c *cloud) runToExit(ctx context.Context, as *assignment, m protocol.Start, lg *slog.Logger, ex executor.Executor, h executor.Handle, cmd executor.Command, limit time.Duration, guest bool) (bool, string) {
-	if t := time.Duration(m.Workload.TimeoutSeconds) * time.Second; t > 0 && t < limit {
-		limit = t
-	}
-	tctx, cancel := context.WithTimeout(ctx, limit)
+// it exits, is stopped, or reaches its time limit, of which it is warned first if limits says so
+// (savewindow.go). guest is true when that is a VM, whose disk it then watches (guestdisk.go).
+func (c *cloud) runToExit(ctx context.Context, as *assignment, m protocol.Start, lg *slog.Logger, ex executor.Executor, h executor.Handle, cmd executor.Command, limits runLimits, guest bool) (bool, string) {
+	tctx, cancel := context.WithTimeout(ctx, limits.limit)
 	defer cancel()
 
 	// What the task prints stays on this host: in a file a caller can read from here, if the
@@ -666,7 +664,9 @@ func (c *cloud) runToExit(ctx context.Context, as *assignment, m protocol.Start,
 	if guest {
 		defer c.watchGuestDisk(tctx, as, ex, h, lg)()
 	}
+	warned := c.warnBeforeLimit(tctx, ex, h, limits, lg)
 	code, err := ex.Exec(tctx, h, cmd)
+	told := warned()
 
 	switch {
 	case c.fault(as) != "":
@@ -679,7 +679,13 @@ func (c *cloud) runToExit(ctx context.Context, as *assignment, m protocol.Start,
 	case tctx.Err() == context.DeadlineExceeded:
 		c.setOutcome(as, codeTimeout, 0)
 		end(nil, codeTimeout)
-		return false, fmt.Sprintf("stopped after its time limit of %s", limit)
+		return false, fmt.Sprintf("stopped after its time limit of %s", limits.limit)
+	case told && (err != nil || code == -1 || code == signalledTERM):
+		// The warning ended it, or its connection with it: it did not get to choose an exit
+		// code, so this is the time limit's doing and not a result.
+		c.setOutcome(as, codeTimeout, 0)
+		end(nil, codeTimeout)
+		return false, fmt.Sprintf("ended when it was told that its time limit of %s was near", limits.limit)
 	case err != nil:
 		end(nil, "failed")
 		return false, fmt.Sprintf("running task: %v", err)
@@ -1044,14 +1050,18 @@ func (c *cloud) execute(ctx context.Context, as *assignment, m protocol.Start, l
 
 	if m.Workload.Kind == workloadTask {
 		taskRan(false)
+		limits := taskLimits(spec, m.Workload)
+		if limits.save > 0 {
+			taskCache += writeTaskPID
+		}
 		ran, reason := c.runToExit(ctx, as, m, lg, c.o.Executor, h,
-			taskCommand(m.Workload, spec, hooks, guestTaskFiles(guestPlatform(m.Image)), taskCache), spec.Timeout(), true)
+			taskCommand(m.Workload, spec, hooks, guestTaskFiles(guestPlatform(m.Image)), taskCache, limits), limits, true)
 		taskRan(ran)
 		return ran, reason
 	}
 	if !runner {
 		return c.runToExit(ctx, as, m, lg, c.o.Executor, h,
-			executor.Command{Script: scriptEntry, Stdin: strings.NewReader(m.Workload.Script)}, c.policy().ScriptTimeout(), true)
+			executor.Command{Script: scriptEntry, Stdin: strings.NewReader(m.Workload.Script)}, runLimits{limit: soonerLimit(c.policy().ScriptTimeout(), m.Workload)}, true)
 	}
 	return c.runRunner(ctx, as, m, lg, c.o.Executor, h, entryScript(m.Image), nil, stageRunnerCopy, true)
 }

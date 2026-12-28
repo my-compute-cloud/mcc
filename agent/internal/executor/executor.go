@@ -118,6 +118,13 @@ type Executor interface {
 	GuestPlatforms() []string
 }
 
+// Warner is an executor that can itself ask the command Exec is running to end, with SIGTERM
+// to that process and none of those it started. Without it the agent asks from inside the
+// machine, with a command of its own.
+type Warner interface {
+	Warn(ctx context.Context, h Handle) error
+}
+
 // Usage is what a machine, or the processes of work on the host, have used so far.
 type Usage struct {
 	// CPU is the CPU time used, summed over all CPUs. For a VM it is all the guest did.
