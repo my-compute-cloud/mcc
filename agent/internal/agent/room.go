@@ -1,0 +1,319 @@
+package agent
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"runtime"
+	"sort"
+	"time"
+
+	"github.com/my-compute-cloud/mcc/agent/internal/config"
+	"github.com/my-compute-cloud/mcc/agent/internal/executor"
+	"github.com/my-compute-cloud/mcc/agent/internal/protocol"
+)
+
+// A host whose owner sets host_tasks.admit to "compute" takes work on the host itself by the CPU
+// and memory the work needs and the machine has to give, not by counting it. Memory is a hard
+// limit: work that does not fit swaps, and slows everything. CPU is a soft one: work that wants
+// more than there is only takes longer. What a run is expected to use comes with its request, or
+// from its task in the policy. Nothing already running is ever stopped for want of room.
+
+const (
+	// measureEvery is how often the agent looks at what work on the host uses, and at how busy
+	// the machine is.
+	measureEvery = 10 * time.Second
+	// smoothOver is the time CPU use is averaged over. Work comes in bursts, and neither a burst
+	// nor a quiet moment says what it will use next.
+	smoothOver = 5 * time.Minute
+	// tellRoomEvery is the most often the control plane is told that the room has drifted. What
+	// starts, ends or is refused here is told at once.
+	tellRoomEvery = time.Minute
+)
+
+// smooth moves an average towards what was seen over the last dt.
+func smooth(average, seen float64, dt time.Duration) float64 {
+	return average + (seen-average)*(1-math.Exp(-dt.Seconds()/smoothOver.Seconds()))
+}
+
+// machineNow is the machine as a decision about room sees it.
+type machineNow struct {
+	cpus             int
+	total, available uint64
+	pressure         string
+	// busy is how many CPUs everything on the machine keeps busy, on average of late.
+	busy float64
+}
+
+// holding is what one piece of work, or one VM, is expected to use and uses now.
+type holding struct {
+	needs  config.Needs
+	cores  float64 // on average of late
+	memory uint64
+}
+
+// growth is how much more memory it is expected to take than it has now.
+func (h holding) growth() int64 {
+	return max(0, int64(h.needs.MemoryMB)<<20-int64(h.memory))
+}
+
+// room is what the host has to give one more run.
+type room struct {
+	cores    float64
+	memory   int64 // bytes; below 0 when more is promised than there is
+	pressure string
+	// idle is true when the machine has no work at all. Then it takes one run however much that
+	// is said to need: there is nothing to wait for that would make more room.
+	idle bool
+}
+
+// roomFor works out the room left beside the work on the host itself and the VMs. A VM takes its
+// memory from the host only as its guest touches it, so what one was given and has not taken yet
+// is spoken for, whether it runs a job or is warm and waits for one. What its guest does with the
+// CPU is in the machine's reading, as is everything else that is not the agent's.
+func roomFor(m machineNow, h config.HostTasks, runs, vms []holding, idle bool) room {
+	memory := int64(m.available) - int64(h.MemoryReserve(m.total))
+	cores, other := float64(m.cpus)*h.Overcommit(), m.busy
+	for _, r := range runs {
+		memory -= r.growth()
+		cores -= max(r.needs.CPUCores, r.cores)
+		other -= r.cores
+	}
+	for _, v := range vms {
+		memory -= v.growth()
+	}
+	return room{cores: cores - max(0, other), memory: memory, pressure: m.pressure, idle: idle}
+}
+
+func (r room) short() bool { return r.pressure == "warning" || r.pressure == "critical" }
+
+// refuses says why there is no room for a run, or "" if there is.
+func (r room) refuses(n config.Needs) string {
+	switch {
+	case r.short():
+		return fmt.Sprintf("the machine is short of memory (its memory pressure is %s)", r.pressure)
+	case r.idle:
+		return ""
+	case int64(n.MemoryMB)<<20 > r.memory:
+		return fmt.Sprintf("no room: it needs %d MB of memory, and the host has %d MB to give", n.MemoryMB, max(0, r.memory>>20))
+	case n.CPUCores > r.cores+1e-9:
+		return fmt.Sprintf("no room: it needs %.1f CPUs, and the host has %.1f to give", n.CPUCores, max(0, r.cores))
+	}
+	return ""
+}
+
+// fits is how many runs of the usual size there is room for, for a control plane from before
+// room was reported, which counts slots.
+func (r room) fits() int {
+	n := config.DefaultNeeds
+	switch {
+	case r.short():
+		return 0
+	case r.memory < 0 || r.cores < 0:
+		return btoi(r.idle)
+	}
+	return max(btoi(r.idle), int(min(float64(r.memory>>20)/float64(n.MemoryMB), r.cores/n.CPUCores)))
+}
+
+func btoi(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// room is what the machine has to give now, whichever cloud asks.
+func (a *Agent) room() room {
+	a.mu.Lock()
+	var runs, vms []holding
+	size := a.resources().MemoryMB
+	for _, c := range a.clouds {
+		for _, as := range c.assignments {
+			if isTerminal(as.state) {
+				continue
+			}
+			h := holding{needs: as.needs}
+			if as.meter != nil {
+				h.cores, h.memory = as.meter.cores, as.meter.memory
+			}
+			if as.host {
+				runs = append(runs, h)
+				continue
+			}
+			h.needs.MemoryMB = size
+			if as.machine.MemoryMb > 0 {
+				h.needs.MemoryMB = as.machine.MemoryMb
+			}
+			vms = append(vms, h)
+		}
+	}
+	busy := a.busy
+	a.mu.Unlock()
+	idle := len(runs)+len(vms) == 0
+	if a.warm != nil {
+		vms = append(vms, a.warm.holdings()...)
+	}
+	var m machineNow
+	if a.o.machine != nil {
+		m = a.o.machine()
+	} else {
+		mem := memory()
+		m = machineNow{cpus: runtime.NumCPU(), total: mem.total, available: mem.available, pressure: mem.pressure, busy: busy}
+	}
+	return roomFor(m, a.policy().HostTasks, runs, vms, idle)
+}
+
+// holdings are the warm VMs, each with the memory it was given.
+func (w *warmPool) holdings() []holding {
+	w.mu.Lock()
+	vms := append([]*warmVM{}, w.vms...)
+	w.mu.Unlock()
+	metered, _ := w.a.o.Executor.(executor.Metered)
+	var out []holding
+	for _, vm := range vms {
+		h := holding{needs: config.Needs{MemoryMB: vm.spec.res.MemoryMB}}
+		if metered != nil && vm.ready() {
+			if u, ok := metered.Usage(vm.h); ok {
+				h.memory = u.Memory
+			}
+		}
+		out = append(out, h)
+	}
+	return out
+}
+
+// byCompute reports whether this machine takes work on the host itself by what it needs.
+func (c *cloud) byCompute() bool {
+	return c.hostSlots() > 0 && c.a.policy().HostTasks.ByCompute()
+}
+
+// needed is what a run on the host itself is expected to use: what its request says, or its
+// task's owner, or what any run is taken to need.
+func (c *cloud) needed(w protocol.Workload) config.Needs {
+	if w.Needs.CpuMilli > 0 && w.Needs.MemoryMb > 0 {
+		return config.Needs{CPUCores: float64(w.Needs.CpuMilli) / 1000, MemoryMB: w.Needs.MemoryMb}
+	}
+	return c.policy().Tasks[w.Task].Needed()
+}
+
+// noHostRoom says why this cloud may not start one more run on the host itself, or "".
+func (c *cloud) noHostRoom(w protocol.Workload) string {
+	if c.hostRoom() <= 0 {
+		return "no free host slot"
+	}
+	if c.byCompute() {
+		return c.a.room().refuses(c.needed(w))
+	}
+	return ""
+}
+
+// roomReport is what the control plane is told of the room, with the work of its own that the
+// figures already take account of: what it sent since, it subtracts itself.
+func (c *cloud) roomReport(r room) protocol.HostRoom {
+	free := -1
+	if n := c.hostRoom(); c.hostSlots() != config.NoLimit || c.a.policy().HostTasks.Slots() != config.NoLimit {
+		free = n
+	}
+	out := protocol.HostRoom{
+		CpuMilli: int(max(0, r.cores) * 1000), MemoryMb: int(max(0, r.memory) >> 20),
+		RunsFree: free, Idle: r.idle, Pressure: r.pressure, Counted: []string{},
+	}
+	c.mu.Lock()
+	for id, as := range c.assignments {
+		if !isTerminal(as.state) {
+			out.Counted = append(out.Counted, id)
+		}
+	}
+	c.mu.Unlock()
+	sort.Strings(out.Counted)
+	return out
+}
+
+// measureLoop looks at what work on the host uses, and at how busy the machine is, every
+// measureEvery until ctx ends. Where room is made by compute it measures the VMs too, and tells
+// each cloud when the room has changed.
+func (a *Agent) measureLoop(ctx context.Context) {
+	every := a.o.MeasureEvery
+	if every == 0 {
+		every = measureEvery
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	a.readBusy()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		a.readBusy()
+		for _, c := range a.clouds {
+			byCompute := c.byCompute()
+			for _, as := range c.metered() {
+				if as.host || byCompute {
+					c.measure(as)
+				}
+			}
+		}
+		for _, c := range a.clouds {
+			if c.byCompute() && c.roomDrifted(a.room()) {
+				c.sendCapacity()
+			}
+		}
+	}
+}
+
+// readBusy takes the machine's CPU counters into the average of how many CPUs are busy.
+func (a *Agent) readBusy() {
+	now, at := cpuTimes(), time.Now()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	before, dt := a.ticks, at.Sub(a.ticksAt)
+	a.ticks, a.ticksAt = now, at
+	share, ok := busyShare(before, now)
+	if !ok {
+		return
+	}
+	seen := share * float64(runtime.NumCPU())
+	if !a.busyRead {
+		a.busy, a.busyRead = seen, true
+		return
+	}
+	a.busy = smooth(a.busy, seen, dt)
+}
+
+// busyShare is the share of the CPU time between two readings that was not idle. ok is false
+// without two readings, and when a counter began again from zero.
+func busyShare(before, after []protocol.CpuTime) (float64, bool) {
+	if len(before) == 0 || len(before) != len(after) {
+		return 0, false
+	}
+	total, idle := 0, 0
+	for i, c := range after {
+		d := c.Milliseconds - before[i].Milliseconds
+		if d < 0 {
+			return 0, false
+		}
+		total += d
+		if c.Mode == "idle" || c.Mode == "iowait" {
+			idle += d
+		}
+	}
+	if total == 0 {
+		return 0, false
+	}
+	return 1 - float64(idle)/float64(total), true
+}
+
+// roomDrifted reports whether the room differs from what this cloud was last told by enough to
+// say so again.
+func (c *cloud) roomDrifted(r room) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	was := c.roomTold
+	if r.pressure != was.pressure || r.idle != was.idle {
+		return true
+	}
+	return time.Since(c.roomToldAt) >= tellRoomEvery &&
+		(math.Abs(r.cores-was.cores) >= 0.25 || math.Abs(float64(r.memory-was.memory)) >= 512<<20)
+}

@@ -401,8 +401,8 @@ func (c *cloud) hostPolicyCheck(m protocol.Start) (reason, code string) {
 		if reason, code := c.taskPolicyCheck(m.Workload); reason != "" {
 			return reason, code
 		}
-		if c.hostRoom() <= 0 {
-			return "no free host slot", codeRefusedCapacity
+		if why := c.noHostRoom(m.Workload); why != "" {
+			return why, codeRefusedCapacity
 		}
 		return "", ""
 	}
@@ -437,8 +437,8 @@ func (c *cloud) hostPolicyCheck(m protocol.Start) (reason, code string) {
 	if c.hostRunner() == "" {
 		return "this host has no Actions runner yet", codeRefusedCapacity
 	}
-	if c.hostRoom() <= 0 {
-		return "no free host slot", codeRefusedCapacity
+	if why := c.noHostRoom(m.Workload); why != "" {
+		return why, codeRefusedCapacity
 	}
 	return "", ""
 }
@@ -794,6 +794,10 @@ func (c *cloud) handleStart(ctx context.Context, m protocol.Start) {
 	if reason, code := c.policyCheck(m); reason != "" {
 		c.a.admit.Unlock()
 		c.log.Warn("refusing start", "assignment", m.AssignmentID, "reason", reason)
+		if code == codeRefusedCapacity && c.byCompute() {
+			// The control plane sent it by an older reading, and is about to place it again.
+			c.sendCapacity()
+		}
 		c.send(&protocol.Status{Type: protocol.TypeStatus, AssignmentID: m.AssignmentID, State: protocol.AgentAssignmentStateFailed, Reason: "refused: " + reason, Code: code})
 		return
 	}
@@ -802,6 +806,7 @@ func (c *cloud) handleStart(ctx context.Context, m protocol.Start) {
 	as := &assignment{id: m.AssignmentID, state: protocol.AgentAssignmentStateStarting, cancel: cancel, tl: newTimeline()}
 	if m.Isolation == protocol.IsolationHost {
 		as.host = true
+		as.needs = c.needed(m.Workload)
 	} else {
 		as.platform = guestPlatform(m.Image)
 		as.script = m.Workload.Kind == workloadScript
@@ -813,9 +818,10 @@ func (c *cloud) handleStart(ctx context.Context, m protocol.Start) {
 	c.assignments[m.AssignmentID] = as
 	c.mu.Unlock()
 	c.a.admit.Unlock()
-	// What this cloud took, the others no longer have.
+	// What this cloud took, the others no longer have. Where room goes by compute, this cloud is
+	// told what is left too: it cannot count that for itself.
 	for _, other := range c.a.clouds {
-		if other != c {
+		if other != c || c.byCompute() {
 			other.sendCapacity()
 		}
 	}

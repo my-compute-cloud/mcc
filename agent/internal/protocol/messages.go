@@ -151,6 +151,32 @@ type TaskCapacity struct {
 	MaxConcurrent int `json:"max_concurrent,omitempty"`
 	// True if the task reads input a caller gives it. Absent or false means a request with input is refused
 	Stdin bool `json:"stdin,omitempty"`
+	// What a run is taken to need when its request does not say, on a host that reports room. Absent otherwise
+	Needs WorkNeeds `json:"needs,omitzero"`
+}
+
+// WorkNeeds: What a run on the host itself is expected to use.
+type WorkNeeds struct {
+	// CPUs on average, times 1000
+	CpuMilli int `json:"cpu_milli,omitempty"`
+	// Memory at its peak
+	MemoryMb int `json:"memory_mb,omitempty"`
+}
+
+// HostRoom: What a host has to give one more run on the host itself, where its owner has it take such work by compute (host_tasks.admit) and not by counting. The host decides from its own reading when work arrives; this is for choosing where to send it.
+type HostRoom struct {
+	// CPUs, times 1000, beside what runs and what that is expected to use
+	CpuMilli int `json:"cpu_milli"`
+	// Memory, beside what runs, what that is expected to grow by and what the owner keeps free
+	MemoryMb int `json:"memory_mb"`
+	// How many more runs its owner's limit on their number leaves; -1 where there is none
+	RunsFree int `json:"runs_free"`
+	// True when the machine has no work at all. It then takes one run whatever that needs
+	Idle bool `json:"idle"`
+	// The system's own word on how short of memory it is, where it gives one: normal, warning or critical. In the last two the host takes nothing new
+	Pressure string `json:"pressure,omitempty"`
+	// The assignments of this cloud, running here, that the figures take account of. What was sent after them is not in the figures
+	Counted []string `json:"counted"`
 }
 
 // Workload: What to run. The agent maps kind to a fixed entry command, or for a task to the command its owner declared under that name. A script is the one free-form kind: it runs only inside a VM, and only on a host whose owner allows scripts.
@@ -178,6 +204,8 @@ type Workload struct {
 	StoreOutput bool `json:"store_output,omitempty"`
 	// task and script: SHA-256, in hex, of a secret the task's caller chose. The host gives the task's output to whoever shows that secret. The control plane never has the secret itself
 	OutputSecretHash string `json:"output_secret_hash,omitempty"`
+	// task only, on the host itself: what its caller expects the run to use. Absent if the caller did not say
+	Needs WorkNeeds `json:"needs,omitzero"`
 }
 
 // Hello: First message from the agent, answering challenge.
@@ -228,6 +256,8 @@ type Capacity struct {
 	Scripts bool `json:"scripts,omitempty"`
 	// Why this host takes no new work although it could: "upgrade" while a newer agent waits for it to be idle, "owner" when its owner asked, "disk" while a volume it keeps VMs or caches on is nearly full. Absent or empty otherwise
 	Draining string `json:"draining,omitempty"`
+	// Present only on a host that takes work on the host itself by compute. host_slots_free is then how many runs of the usual size there is room for
+	Room HostRoom `json:"room,omitzero"`
 	// host:port where this host gives a task's output to a caller that shows the task's secret. Absent unless its owner turned that on
 	OutputAddress string `json:"output_address,omitempty"`
 	// The public key of the host's output listener: base64 of its SubjectPublicKeyInfo. Present whenever the host keeps task output, whether or not it listens; a caller reading through the relay agrees an encryption key with it
@@ -279,6 +309,10 @@ type WorkUsage struct {
 	CpuMilliseconds int `json:"cpu_milliseconds,omitempty"`
 	// The most memory it held at once, as often as the agent looked
 	MemoryPeakBytes int `json:"memory_peak_bytes,omitempty"`
+	// True if the figures are of every process the work started on the host, whichever session or process group it is in. Absent from agents that measured only one process group, and for a VM
+	Whole bool `json:"whole,omitempty"`
+	// How long the work's process ran, where the agent knows
+	RunMilliseconds int `json:"run_milliseconds,omitempty"`
 }
 
 // WorkSample: What one piece of work running now has used so far.
@@ -288,6 +322,12 @@ type WorkSample struct {
 	CpuMilliseconds int `json:"cpu_milliseconds"`
 	// Memory it holds now
 	MemoryBytes int `json:"memory_bytes"`
+	// The most memory it has held at once so far. Absent from agents that do not say
+	MemoryPeakBytes int `json:"memory_peak_bytes,omitempty"`
+	// True if the figures are of every process the work started on the host, whichever session or process group it is in. Absent from agents that measured only one process group, and for a VM
+	Whole bool `json:"whole,omitempty"`
+	// How long the work's process has run, where the agent knows
+	RunMilliseconds int `json:"run_milliseconds,omitempty"`
 }
 
 // GpuUsage: One GPU of the machine, and how busy it is.

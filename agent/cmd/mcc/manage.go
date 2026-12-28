@@ -790,7 +790,7 @@ func (p params) Set(v string) error {
 }
 
 func task(args []string) error {
-	const usage = "mcc task list | show TASK | cancel TASK | run --pool POOL (NAME [--param KEY=VALUE]... | --script FILE) [--timeout SECONDS] [--wait]"
+	const usage = "mcc task list | show TASK | cancel TASK | run --pool POOL (NAME [--param KEY=VALUE]... | --script FILE) [--timeout SECONDS] [--cpu-cores N --memory-mb N] [--wait]"
 	if len(args) == 0 {
 		return errors.New("usage: " + usage)
 	}
@@ -798,6 +798,8 @@ func task(args []string) error {
 	poolName := fs.String("pool", "", "the pool to run it in")
 	script := fs.String("script", "", "a file holding a shell script to run in a VM, or - for standard input")
 	timeout := fs.Int("timeout", 0, "seconds it may run; the host's own limit still applies")
+	cpuCores := fs.Float64("cpu-cores", 0, "CPUs it is expected to use on average, for a host that takes work by compute; goes with --memory-mb")
+	memoryMB := fs.Int("memory-mb", 0, "memory it is expected to use at its peak, in MB; goes with --cpu-cores")
 	wait := fs.Bool("wait", false, "wait for it to end, and exit as it did")
 	p := params{}
 	fs.Var(p, "param", "a parameter for a declared task, KEY=VALUE; may be repeated")
@@ -889,6 +891,12 @@ func task(args []string) error {
 		}
 		if *timeout > 0 {
 			body["timeout_seconds"] = *timeout
+		}
+		if *cpuCores != 0 || *memoryMB != 0 {
+			if *cpuCores <= 0 || *memoryMB <= 0 {
+				return errors.New("--cpu-cores and --memory-mb go together, both above 0")
+			}
+			body["needs"] = map[string]any{"cpu_cores": *cpuCores, "memory_mb": *memoryMB}
 		}
 		// The secret that opens the task's output on its host is the caller's; only its hash is sent.
 		if secret := os.Getenv("MCC_TASK_SECRET"); secret != "" {

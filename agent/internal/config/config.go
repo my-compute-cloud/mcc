@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"os"
@@ -310,6 +311,26 @@ func (o TaskOutput) validate() error {
 	return nil
 }
 
+// Needs is what a run on the host itself is expected to use: CPUs on average, and memory at its
+// peak.
+type Needs struct {
+	CPUCores float64 `json:"cpu_cores"`
+	MemoryMB int     `json:"memory_mb"`
+}
+
+// DefaultNeeds is what a run is taken to need when neither its request nor its task says: enough
+// for a build of some size, so that work of unknown weight does not crowd the host. The control
+// plane assumes the same (control-plane/src/scheduler/room.ts).
+var DefaultNeeds = Needs{CPUCores: 3, MemoryMB: 6144}
+
+// Needed is what a run of the task is expected to use when its request does not say.
+func (t Task) Needed() Needs {
+	if t.Needs != nil {
+		return *t.Needs
+	}
+	return DefaultNeeds
+}
+
 // Task is one command the owner lets the control plane ask for.
 type Task struct {
 	// Command is the program and its arguments, run as written: no shell reads it. The program
@@ -330,6 +351,9 @@ type Task struct {
 	// MaxConcurrent is how many runs of it there may be at once. Zero means as many as the
 	// host's slots allow: its VM slots through a pool with an image, host_tasks.max otherwise.
 	MaxConcurrent int `json:"max_concurrent"`
+	// Needs is what a run is expected to use, for a host that admits work by compute
+	// (host_tasks.admit) and a request that does not say.
+	Needs *Needs `json:"needs"`
 	// Stdin lets a request give the task input, which it reads on its standard input exactly
 	// as the caller sent it. False means a request with input is refused.
 	Stdin bool `json:"stdin"`
@@ -526,6 +550,9 @@ func (p Policy) validateTasks() error {
 		if t.TimeoutSeconds < 0 || t.MaxConcurrent < 0 {
 			return fmt.Errorf("policy: tasks.%s: timeout_seconds and max_concurrent must not be negative", name)
 		}
+		if n := t.Needs; n != nil && (n.CPUCores <= 0 || n.MemoryMB <= 0) {
+			return fmt.Errorf("policy: tasks.%s.needs must have cpu_cores and memory_mb, both above 0", name)
+		}
 		if t.SaveSeconds < 0 {
 			return fmt.Errorf("policy: tasks.%s.save_seconds must not be negative", name)
 		}
@@ -555,8 +582,19 @@ func (p Policy) validateTasks() error {
 // HostTasks is the owner's say on work that runs on the host itself.
 type HostTasks struct {
 	Enabled bool `json:"enabled"`
-	// Max is how much such work runs at once. Zero means one.
+	// Max is how much such work runs at once. Zero means one, or with Admit "compute" as much as
+	// there is room for.
 	Max int `json:"max"`
+	// Admit is how the host decides whether it has room for more: "slots" (the default) counts
+	// what runs, up to Max; "compute" goes by the CPU and memory that work needs and the machine
+	// has to give.
+	Admit string `json:"admit"`
+	// CPUOvercommit is, with Admit "compute", how much CPU work may be expected to use together,
+	// as a multiple of what the machine has: work is seldom busy all at once. Zero means 1.5.
+	CPUOvercommit float64 `json:"cpu_overcommit"`
+	// MemoryReserveMB is, with Admit "compute", the memory kept free of such work. Zero means 8
+	// GB or a tenth of the machine's, whichever is more.
+	MemoryReserveMB int `json:"memory_reserve_mb"`
 	// Dir is where each piece of work gets its directory. Empty means work/ in the agent's own
 	// directory. With User set it must be a directory that user can write to.
 	Dir string `json:"dir"`
@@ -577,10 +615,36 @@ type HostTasks struct {
 // Persistent reports whether work keeps its directories between runs.
 func (h HostTasks) Persistent() bool { return h.Workspace == "persistent" }
 
-// Slots is how much work the host runs directly at once: zero unless enabled.
+// NoLimit is Slots for a host that sets no limit to how much runs at once.
+const NoLimit = math.MaxInt32
+
+// ByCompute reports whether the host takes work by what it needs and not by counting it.
+func (h HostTasks) ByCompute() bool { return h.Enabled && h.Admit == "compute" }
+
+// Overcommit is how much CPU work may be expected to use, as a multiple of the machine's.
+func (h HostTasks) Overcommit() float64 {
+	if h.CPUOvercommit > 0 {
+		return h.CPUOvercommit
+	}
+	return 1.5
+}
+
+// MemoryReserve is the memory, in bytes, kept free on a machine with total of it.
+func (h HostTasks) MemoryReserve(total uint64) uint64 {
+	if h.MemoryReserveMB > 0 {
+		return uint64(h.MemoryReserveMB) << 20
+	}
+	return max(8<<30, total/10)
+}
+
+// Slots is how much work the host runs directly at once: zero unless enabled, and NoLimit where
+// only what it needs limits it.
 func (h HostTasks) Slots() int {
 	if !h.Enabled {
 		return 0
+	}
+	if h.ByCompute() && h.Max == 0 {
+		return NoLimit
 	}
 	return max(1, h.Max)
 }
@@ -728,6 +792,15 @@ func (h HostTasks) validate(p Policy) error {
 	}
 	if h.Max < 0 {
 		return fmt.Errorf("policy: host_tasks.max must not be negative")
+	}
+	if h.Admit != "" && h.Admit != "slots" && h.Admit != "compute" {
+		return fmt.Errorf("policy: host_tasks.admit must be slots or compute")
+	}
+	if h.CPUOvercommit < 0 || h.CPUOvercommit > 16 || h.MemoryReserveMB < 0 {
+		return fmt.Errorf("policy: host_tasks.cpu_overcommit must be from 0 to 16, and memory_reserve_mb must not be negative")
+	}
+	if h.Admit != "compute" && (h.CPUOvercommit != 0 || h.MemoryReserveMB != 0) {
+		return fmt.Errorf("policy: host_tasks.cpu_overcommit and memory_reserve_mb mean nothing without \"admit\": \"compute\"")
 	}
 	if h.Dir != "" && !filepath.IsAbs(h.Dir) {
 		return fmt.Errorf("policy: host_tasks.dir must be a full path")

@@ -21,6 +21,14 @@ type workMeter struct {
 	memory uint64
 	peak   uint64
 	seen   bool
+	// cores is how many CPUs it keeps busy, on average of late (smooth), as of coresAt, when it
+	// had used coresCPU. It begins at none.
+	cores    float64
+	coresAt  time.Time
+	coresCPU time.Duration
+	// whole and ran are as the executor last said (executor.Usage).
+	whole bool
+	ran   time.Duration
 }
 
 // meter starts measuring an assignment's work, if its executor can, and notes the machine it
@@ -38,7 +46,7 @@ func (c *cloud) meter(as *assignment, ex executor.Executor, h executor.Handle, w
 	if !ok {
 		return
 	}
-	wm := &workMeter{ex: m, h: h}
+	wm := &workMeter{ex: m, h: h, coresAt: time.Now()}
 	if warm {
 		if u, ok := m.Usage(h); ok {
 			wm.base = u.CPU
@@ -49,8 +57,8 @@ func (c *cloud) meter(as *assignment, ex executor.Executor, h executor.Handle, w
 	c.mu.Unlock()
 }
 
-// measure looks at what an assignment's work uses now. It is called about once a minute, and
-// once more before the work's machine is stopped, so that its last figures are kept.
+// measure looks at what an assignment's work uses now. It is called every few seconds for work
+// on the host itself, about once a minute for a VM, and once more before the work's machine is stopped, so that its last figures are kept.
 func (c *cloud) measure(as *assignment) {
 	c.mu.Lock()
 	wm := as.meter
@@ -70,24 +78,36 @@ func (c *cloud) measure(as *assignment) {
 	}
 	wm.memory = u.Memory
 	wm.peak = max(wm.peak, u.Memory, u.MemoryPeak)
+	wm.whole, wm.ran = u.Whole, u.Ran
+	if now := time.Now(); now.Sub(wm.coresAt) >= time.Second {
+		dt := now.Sub(wm.coresAt)
+		wm.cores = smooth(wm.cores, (wm.cpu-wm.coresCPU).Seconds()/dt.Seconds(), dt)
+		wm.coresAt, wm.coresCPU = now, wm.cpu
+	}
+}
+
+// metered is this cloud's work that has not ended and can be measured.
+func (c *cloud) metered() []*assignment {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []*assignment
+	for _, as := range c.assignments {
+		if as.meter != nil && !isTerminal(as.state) {
+			out = append(out, as)
+		}
+	}
+	return out
 }
 
 // workSamples measures the work running for this cloud, for a heartbeat.
 func (c *cloud) workSamples() []protocol.WorkSample {
-	c.mu.Lock()
-	var metered []*assignment
-	for _, as := range c.assignments {
-		if as.meter != nil && !isTerminal(as.state) {
-			metered = append(metered, as)
-		}
-	}
-	c.mu.Unlock()
 	var out []protocol.WorkSample
-	for _, as := range metered {
+	for _, as := range c.metered() {
 		c.measure(as)
 		c.mu.Lock()
 		if wm := as.meter; wm.seen {
-			out = append(out, protocol.WorkSample{AssignmentID: as.id, CpuMilliseconds: int(wm.cpu.Milliseconds()), MemoryBytes: int(wm.memory)})
+			out = append(out, protocol.WorkSample{AssignmentID: as.id, CpuMilliseconds: int(wm.cpu.Milliseconds()), MemoryBytes: int(wm.memory),
+				MemoryPeakBytes: int(wm.peak), Whole: wm.whole, RunMilliseconds: int(wm.ran.Milliseconds())})
 		}
 		c.mu.Unlock()
 	}
@@ -101,5 +121,6 @@ func (as *assignment) workUsage() protocol.WorkUsage {
 	if wm == nil || !wm.seen {
 		return protocol.WorkUsage{}
 	}
-	return protocol.WorkUsage{CpuMilliseconds: int(wm.cpu.Milliseconds()), MemoryPeakBytes: int(wm.peak)}
+	return protocol.WorkUsage{CpuMilliseconds: int(wm.cpu.Milliseconds()), MemoryPeakBytes: int(wm.peak),
+		Whole: wm.whole, RunMilliseconds: int(wm.ran.Milliseconds())}
 }

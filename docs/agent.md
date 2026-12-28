@@ -145,7 +145,9 @@ What the clouds share is the machine:
   machine has free, and told again when another cloud takes or gives back a slot. Two clouds
   may still ask for the last slot at once; one is refused for want of room and its control
   plane places the work elsewhere. Nothing reserves a share for a cloud: the first to ask gets
-  the slot. Each cloud's plan counts the machine as one of its hosts.
+  the slot. Each cloud's plan counts the machine as one of its hosts. A machine that takes
+  [work by the compute it needs](#work-by-the-compute-it-needs) counts every cloud's work in
+  the same way, and a cloud without a `max` of its own then has no limit on the number.
 - **Images and the runner.** A base image is kept by its source, so one that two clouds name
   is fetched once.
 - **Draining and upgrading.** `mcc drain` and a newer agent drain the machine for every cloud.
@@ -368,13 +370,13 @@ files every five seconds, and when one changes it reads them again:
 
 - Most of the policy takes effect at once: how many VMs and how big (`max_vms`, `cpus`,
   `memory_mb`, `disk_gb`), which images, repositories, workloads and tasks it takes,
-  `active_hours`, `host_tasks.max`, `warm_vms`, network isolation, disk and retention
+  `active_hours`, `host_tasks.max`, `admit`, `cpu_overcommit` and `memory_reserve_mb`, `warm_vms`, network isolation, disk and retention
   settings, `log_level`, and `tailnet` other than `tailscale`. Work already running keeps what it was started with; the next VM is
   made by the new policy. Each control plane is told the new policy and what the host will
   take under it, and warm VMs of the old size are replaced.
 - What the agent sets up when it starts waits for a fresh agent: `cache_dir`, `cache_scope`,
   `cache_max_gb`, `share_nix_store`, `xcode`, `xcode_metal_toolchain`, `preload_images`,
-  `shared_runner`, `host_tasks` other than `max`, `task_output` other than `upload`,
+  `shared_runner`, the rest of `host_tasks`, `task_output` other than `upload`,
   `upgrade_wait_minutes`, `tailnet.tailscale`, and declaring the first task or allowing scripts on a host that had
   neither (output is kept only from then). The agent keeps the old values of these, logs which
   changed, and switches to a fresh copy of itself once it is idle, as for an upgrade.
@@ -918,7 +920,10 @@ A host only takes such work if its policy says so:
 | `user` | none | The account work runs as. The agent enters it with `sudo -n`, so the agent's account must be allowed to run commands as it without a password |
 | `allow_same_user` | false | Run work as the agent's own account instead. One of this and `user` must be set |
 | `dir` | `work/` in the agent's directory | Where each job gets its directory. Required with `user`, and that account must be able to write to it |
-| `max` | 1 | Jobs on the host at once. Counted apart from `max_vms` |
+| `admit` | `slots` | `slots` takes up to `max` at once, whatever they are. `compute` takes work while the machine has the CPU and memory it needs; see [below](#work-by-the-compute-it-needs) |
+| `max` | 1; with `compute`, no limit | Jobs on the host at once. Counted apart from `max_vms` |
+| `cpu_overcommit` | 1.5 | With `compute`: how much CPU work may be expected to use, as a multiple of the machine's CPUs |
+| `memory_reserve_mb` | 8 GB, or a tenth of the memory if that is more | With `compute`: memory kept free of such work |
 | `workspace` | `fresh` | `fresh` or `persistent`; see below |
 
 **This is not isolation.** A job on the host can do whatever its account can. Run as the
@@ -956,6 +961,39 @@ requests from forks it is not.
 There is no network isolation for such work, so a host with `require_network_isolation`
 refuses it. `cpus`, `memory_mb` and `disk_gb` do not apply.
 
+### Work by the compute it needs
+
+A number of slots treats a run that compiles for hours and one that edits a text file alike.
+With `"admit": "compute"` the host goes by what each needs and what the machine has free:
+
+```json
+"host_tasks": { "enabled": true, "user": "mcc-job", "dir": "/Users/mcc-job/work", "admit": "compute" }
+```
+
+What a run needs is the CPUs it uses on average and its memory at its peak. The request says
+(`needs`, [operations.md](operations.md#running-tasks)); if it does not, `needs` of the task in
+this policy does; and otherwise it is taken to be 3 CPUs and 6144 MB. Nothing holds a run to
+it, and a run is never stopped for using more. The host takes a run when all of this is so:
+
+- **Memory, a hard limit.** What the machine has available, less `memory_reserve_mb`, less what
+  the work already here is still expected to grow by, is enough. A run that has just begun
+  holds almost nothing, so the rest of what it needs stays set aside for it. A VM may take all
+  the memory it was given, so what it has not taken yet is set aside too. A free VM slot with
+  no VM in it is not.
+- **CPU, a soft one.** What the runs here use, each counted as what it was expected to need or
+  what it has used lately if that is more, with what else the machine does and the new run,
+  is at most the machine's CPUs times `cpu_overcommit`. Use is averaged over about five
+  minutes, so a burst does not decide by itself.
+- The system does not report memory pressure (`warning` or `critical`, macOS only), and the
+  host is not draining, for its disk or anything else.
+- `max` and the task's `max_concurrent` allow it, where you set them. An old `max` still
+  counts: take it out to go by compute alone.
+
+A host with no work at all takes one run whatever it needs, unless memory is under pressure,
+so nothing is too large to run at all. The host measures itself every ten seconds and tells the
+control plane its room when that changes; it checks again when work arrives, and work it then has no
+room for goes back to the queue. `max_vms` and VMs are as they are without this.
+
 ## Tasks
 
 A task is a command you write in this host's policy and give a name. Someone with an API token
@@ -985,6 +1023,7 @@ command. Where a task runs is the pool's to say, as for any other work
 | `timeout_seconds` | 3600 | The longest a run may last. A request can ask for less, not more |
 | `save_seconds` | 0, no warning | How long before the limit a run is told to save its work and exit ([below](#saving-work-before-the-time-limit)). At most half of `timeout_seconds` |
 | `max_concurrent` | no limit of its own | Runs of this task at once. `host_tasks.max` still limits everything on the host together |
+| `needs` | 3 CPUs, 6144 MB | What a run uses when its request does not say, as `{ "cpu_cores": 2.5, "memory_mb": 4096 }`, on a host that takes [work by the compute it needs](#work-by-the-compute-it-needs) |
 | `stdin` | `false` | Let a request give the task input, which it reads on its standard input. Without it a request with input is refused |
 | `prepare` | none | A program this host runs before each run, to hand the task what a caller must not choose ([hooks](#hooks-around-a-task)) |
 | `finish` | none | A program this host runs after each run that started |
@@ -1015,7 +1054,7 @@ anything about the hooks. A run ends in one of these ways:
 | It is [warned](#saving-work-before-the-time-limit) and the signal ends it | `failed`, code `timeout` |
 | It is cancelled, or the agent shuts down | `failed`, code `stopped` |
 | The task is not in the policy, or a parameter is not allowed | `failed`, code `refused_policy`; nothing runs |
-| No free slot, or `max_concurrent` reached | `failed`, code `refused_capacity`; nothing runs |
+| No free slot, not the compute it needs, or `max_concurrent` reached | `failed`, code `refused_capacity`; nothing runs |
 | The request has input and the task has no `stdin` | `failed`, code `refused_policy`; nothing runs |
 | It is asked for on the host itself and the host has no `host_tasks` | `failed`, code `refused_policy`; nothing runs |
 | `prepare` fails, prints something that is not `KEY=value`, or runs past its limit | `failed`; nothing runs |
@@ -1059,7 +1098,7 @@ A task runs where the pool it is asked for through runs its work, like a job:
 | Pool | Where the task runs | What limits it |
 |---|---|---|
 | Has an image | In a VM made for the run from that image, deleted afterwards | VM slots: `max_vms`, `cpus`, `memory_mb`, network isolation |
-| Isolation `host` | On this host itself, as the `host_tasks` account | `host_tasks.max` |
+| Isolation `host` | On this host itself, as the `host_tasks` account | `host_tasks.max`, or the [compute it needs](#work-by-the-compute-it-needs) |
 
 You declare a task once. The request names a pool and the task, and the scheduler places it
 on a host of that pool that has declared it and has room. `command` is a path wherever the

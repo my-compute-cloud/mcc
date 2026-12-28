@@ -6,8 +6,11 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -283,5 +286,45 @@ trap 'echo told; ls -A; kill -9 $child; exit 7' TERM; touch "` + ready + `"; wai
 			// Only the work's own: with an account, Stop also ends all else that runs as it.
 			_ = p.remove(context.Background(), pidPath(filepath.Join(p.Dir, h.Name)))
 		})
+	}
+}
+
+func TestUsageIsOfEverythingTheWorkStarted(t *testing.T) {
+	if _, err := exec.LookPath("perl"); err != nil {
+		t.Skip("no perl to start a session with")
+	}
+	p := newProcess(t)
+	h := start(t, p, "u1", executor.StartOptions{})
+	defer p.Stop(context.Background(), h)
+	if _, ok := p.Usage(h); ok {
+		t.Error("work that has not begun said what it uses")
+	}
+	pids := filepath.Join(t.TempDir(), "pid")
+	done := make(chan error, 1)
+	go func() {
+		// Its child makes a session of its own, uses the CPU for a second and outlives it, so the
+		// kernel never counts it as the work's.
+		_, err := p.Exec(context.Background(), h, executor.Command{Script: `
+			perl -e 'use POSIX; setsid(); 1 while ((times)[0] < 1); sleep 60' >/dev/null 2>&1 &
+			echo $! > "` + pids + `"; sleep 3`})
+		done <- err
+	}()
+	defer func() {
+		b, _ := os.ReadFile(pids)
+		if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	}()
+	waitFor(t, func() bool {
+		u, ok := p.Usage(h)
+		return ok && u.Whole && u.CPU > 100*time.Millisecond && u.Memory > 1<<20 && u.Ran > 0
+	})
+	live, _ := p.Usage(h)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	u, ok := p.Usage(h)
+	if !ok || !u.Whole || u.CPU < live.CPU || u.CPU < 900*time.Millisecond || u.MemoryPeak < live.Memory || u.Ran < 3*time.Second || u.Ran > 30*time.Second {
+		t.Errorf("in all %+v, ok %v, after %+v", u, ok, live)
 	}
 }

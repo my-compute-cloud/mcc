@@ -11,31 +11,29 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Process reads one process. ok is false if it has gone, or is another account's and this one
-// may not read it.
-func Process(pid int) (Usage, bool) {
+func readOwn(pid int) (own, bool) {
 	ri, ok := rusage(pid)
 	if !ok {
-		return Usage{}, false
+		return own{}, false
 	}
-	return Usage{CPU: ri.cpu(), Memory: ri.footprint}, true
+	return own{self: ticksToDuration(ri.user + ri.system), children: ticksToDuration(ri.childUser + ri.childSystem), memory: ri.footprint}, true
 }
 
-// Group reads every process of a process group that this account may read, together.
-func Group(pgid int) (Usage, bool) {
-	procs, err := unix.SysctlKinfoProcSlice("kern.proc.pgrp", pgid)
+// readEntries reads the process table: every process, whichever account's.
+func readEntries() ([]entry, bool) {
+	procs, err := unix.SysctlKinfoProcSlice("kern.proc.all")
 	if err != nil {
-		return Usage{}, false
+		return nil, false
 	}
-	var u Usage
-	found := false
+	out := make([]entry, 0, len(procs))
 	for _, p := range procs {
-		if v, ok := Process(int(p.Proc.P_pid)); ok {
-			u.add(v)
-			found = true
-		}
+		t := p.Proc.P_starttime
+		out = append(out, entry{
+			id:   id{pid: int(p.Proc.P_pid), started: uint64(t.Sec)*1e6 + uint64(t.Usec)},
+			ppid: int(p.Eproc.Ppid), pgid: int(p.Eproc.Pgid),
+		})
 	}
-	return u, found
+	return out, true
 }
 
 // WithOpenFile finds a process whose command name begins with comm and that has open a file
@@ -66,10 +64,6 @@ type rusageInfo struct {
 	user, system           uint64 // in Mach absolute time units
 	childUser, childSystem uint64
 	footprint              uint64
-}
-
-func (r rusageInfo) cpu() time.Duration {
-	return ticksToDuration(r.user + r.system + r.childUser + r.childSystem)
 }
 
 func rusage(pid int) (rusageInfo, bool) {

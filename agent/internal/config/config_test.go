@@ -346,3 +346,45 @@ func TestAHostThatRefusesGitHubJobsCannotRunThemOnItself(t *testing.T) {
 		t.Fatalf("refusing GitHub jobs while running them on the host: %v", err)
 	}
 }
+
+func TestHostWorkByCompute(t *testing.T) {
+	p := DefaultPolicy()
+	p.HostTasks = HostTasks{Enabled: true, AllowSameUser: true}
+	if p.HostTasks.ByCompute() || p.HostTasks.Slots() != 1 {
+		t.Errorf("without a word on it: %d slots, by compute %v", p.HostTasks.Slots(), p.HostTasks.ByCompute())
+	}
+	p.HostTasks.Admit = "compute"
+	if err := p.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if h := p.HostTasks; !h.ByCompute() || h.Slots() != NoLimit || h.Overcommit() != 1.5 || h.MemoryReserve(64<<30) != 8<<30 || h.MemoryReserve(100<<30) != 10<<30 {
+		t.Errorf("defaults: %+v", h)
+	}
+	// Another cloud has no limit of its own unless its owner gave it one.
+	c := CloudPolicy{HostTasks: CloudHostTasks{Enabled: true}}
+	if q, err := p.ForCloud(c); err != nil || q.HostTasks.Slots() != NoLimit || !q.HostTasks.ByCompute() {
+		t.Errorf("a cloud: %+v, %v", q.HostTasks, err)
+	}
+	c.HostTasks.Max = 2
+	if q, _ := p.ForCloud(c); q.HostTasks.Slots() != 2 {
+		t.Errorf("a cloud with a limit: %d", q.HostTasks.Slots())
+	}
+	if n := (Task{}).Needed(); n != DefaultNeeds {
+		t.Errorf("needs %+v", n)
+	}
+	for name, change := range map[string]func(*Policy){
+		"another word":        func(p *Policy) { p.HostTasks.Admit = "all" },
+		"options without it":  func(p *Policy) { p.HostTasks.Admit = ""; p.HostTasks.MemoryReserveMB = 1 },
+		"too much overcommit": func(p *Policy) { p.HostTasks.CPUOvercommit = 17 },
+		"a negative reserve":  func(p *Policy) { p.HostTasks.MemoryReserveMB = -1 },
+		"needs without memory": func(p *Policy) {
+			p.Tasks = map[string]Task{"a": {Command: []string{"/bin/true"}, Needs: &Needs{CPUCores: 1}}}
+		},
+	} {
+		q := p
+		change(&q)
+		if q.Validate() == nil {
+			t.Errorf("%s was accepted", name)
+		}
+	}
+}

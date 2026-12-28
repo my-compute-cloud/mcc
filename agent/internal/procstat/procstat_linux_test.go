@@ -11,7 +11,7 @@ func TestStatIsParsedPastAnAwkwardName(t *testing.T) {
 	if !ok {
 		t.Fatal("not parsed")
 	}
-	if s.pgrp != 4200 || s.usage.CPU != 2500*time.Millisecond || s.usage.Memory != 256*pageSize {
+	if s.ppid != 1 || s.pgrp != 4200 || s.started != 100 || s.own.self != 2*time.Second || s.own.children != 500*time.Millisecond || s.own.memory != 256*pageSize {
 		t.Errorf("%+v", s)
 	}
 }

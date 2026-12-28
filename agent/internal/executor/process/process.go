@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/my-compute-cloud/mcc/agent/internal/executor"
+	"github.com/my-compute-cloud/mcc/agent/internal/procstat"
 	"github.com/my-compute-cloud/mcc/agent/internal/protocol"
 )
 
@@ -53,6 +54,10 @@ type Process struct {
 
 	mu   sync.Mutex
 	jobs map[string]*job
+	// sampling guards the jobs' trees, and sampled is when all of them were last looked at.
+	// It is taken before mu, never after.
+	sampling sync.Mutex
+	sampled  time.Time
 	// lanes are the kept directories in use, by "key/lane".
 	lanes map[string]bool
 }
@@ -60,8 +65,10 @@ type Process struct {
 type job struct {
 	dir string
 	cmd *exec.Cmd
-	// ended is what the work used in all, from the kernel when its first process exited; nil
-	// while it runs.
+	// tree is the work's processes, and began when the first of them did (usage.go).
+	tree  *procstat.Tree
+	began time.Time
+	// ended is what the work used in all, once its first process has exited; nil while it runs.
 	ended *executor.Usage
 	// kept are the directories this work was lent, to tidy and give back.
 	kept []kept
@@ -244,19 +251,18 @@ func (p *Process) Exec(ctx context.Context, h executor.Handle, c executor.Comman
 	if err := cmd.Start(); err != nil {
 		return -1, err
 	}
+	p.sampling.Lock()
 	p.mu.Lock()
-	j.cmd = cmd
+	j.cmd, j.tree, j.began = cmd, procstat.NewTree(cmd.Process.Pid), time.Now()
 	p.mu.Unlock()
+	p.sampled = time.Time{} // it is not in the last look
+	p.sampling.Unlock()
 	_ = p.writeState(state{AssignmentID: h.AssignmentID, Dir: j.dir, PID: cmd.Process.Pid, Started: startedAt(cmd.Process.Pid)})
 
 	done := make(chan error, 1)
 	go func() {
 		err := cmd.Wait()
-		if u, ok := endedUsage(cmd.ProcessState); ok {
-			p.mu.Lock()
-			j.ended = &u
-			p.mu.Unlock()
-		}
+		p.end(j, cmd.ProcessState)
 		done <- err
 	}()
 	select {

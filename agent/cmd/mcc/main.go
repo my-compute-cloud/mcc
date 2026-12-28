@@ -13,6 +13,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/ecdsa"
 	"encoding/json"
@@ -401,7 +402,7 @@ func run(args []string) error {
 			log.Warn("this host is not ready to run work without a VM", "problem", problem)
 		}
 		hostEx = px
-		log.Info("this host runs work without a VM", "dir", work, "user", policy.HostTasks.User, "at_once", policy.HostTasks.Slots())
+		log.Info("this host runs work without a VM", "dir", work, "user", policy.HostTasks.User, "at_once", policy.HostTasks.Max, "admit", cmp.Or(policy.HostTasks.Admit, "slots"))
 	}
 
 	// What tasks print is kept here, on the host, and read from here: `mcc logs`, or anything

@@ -122,9 +122,31 @@
         "name": { "type": "string" },
         "timeout_seconds": { "type": "integer", "description": "The longest the owner lets it run" },
         "max_concurrent": { "type": "integer", "description": "Most runs of it at once; 0 means only the host's slots limit them" },
-        "stdin": { "type": "boolean", "description": "True if the task reads input a caller gives it. Absent or false means a request with input is refused" }
+        "stdin": { "type": "boolean", "description": "True if the task reads input a caller gives it. Absent or false means a request with input is refused" },
+        "needs": { "$ref": "#/$defs/WorkNeeds", "description": "What a run is taken to need when its request does not say, on a host that reports room. Absent otherwise" }
       },
       "required": ["name", "timeout_seconds"]
+    },
+    "WorkNeeds": {
+      "type": "object",
+      "description": "What a run on the host itself is expected to use.",
+      "properties": {
+        "cpu_milli": { "type": "integer", "description": "CPUs on average, times 1000" },
+        "memory_mb": { "type": "integer", "description": "Memory at its peak" }
+      }
+    },
+    "HostRoom": {
+      "type": "object",
+      "description": "What a host has to give one more run on the host itself, where its owner has it take such work by compute (host_tasks.admit) and not by counting. The host decides from its own reading when work arrives; this is for choosing where to send it.",
+      "properties": {
+        "cpu_milli": { "type": "integer", "description": "CPUs, times 1000, beside what runs and what that is expected to use" },
+        "memory_mb": { "type": "integer", "description": "Memory, beside what runs, what that is expected to grow by and what the owner keeps free" },
+        "runs_free": { "type": "integer", "description": "How many more runs its owner's limit on their number leaves; -1 where there is none" },
+        "idle": { "type": "boolean", "description": "True when the machine has no work at all. It then takes one run whatever that needs" },
+        "pressure": { "type": "string", "description": "The system's own word on how short of memory it is, where it gives one: normal, warning or critical. In the last two the host takes nothing new" },
+        "counted": { "type": "array", "items": { "type": "string" }, "description": "The assignments of this cloud, running here, that the figures take account of. What was sent after them is not in the figures" }
+      },
+      "required": ["cpu_milli", "memory_mb", "runs_free", "idle", "counted"]
     },
     "Workload": {
       "type": "object",
@@ -141,7 +163,8 @@
         "stdin_base64": { "type": "string", "description": "task only: bytes the caller wants the task to read on its standard input, in base64. The task gets exactly these bytes; nothing is added, trimmed or interpreted on the way" },
         "task_id": { "type": "string", "description": "task and script: the task's id in the control plane's API, which its output is asked for by on the host" },
         "store_output": { "type": "boolean", "description": "task and script: the tenant's plan keeps output, so the host may upload this run's when it ends, if its owner allows uploads" },
-        "output_secret_hash": { "type": "string", "description": "task and script: SHA-256, in hex, of a secret the task's caller chose. The host gives the task's output to whoever shows that secret. The control plane never has the secret itself" }
+        "output_secret_hash": { "type": "string", "description": "task and script: SHA-256, in hex, of a secret the task's caller chose. The host gives the task's output to whoever shows that secret. The control plane never has the secret itself" },
+        "needs": { "$ref": "#/$defs/WorkNeeds", "description": "task only, on the host itself: what its caller expects the run to use. Absent if the caller did not say" }
       },
       "required": ["kind"]
     },
@@ -189,6 +212,7 @@
         "tasks": { "type": "array", "items": { "$ref": "#/$defs/TaskCapacity" }, "description": "Tasks this host's owner has declared. Absent if none" },
         "scripts": { "type": "boolean", "description": "True if this host's owner lets free-form scripts run in its VMs. Absent or false otherwise" },
         "draining": { "type": "string", "description": "Why this host takes no new work although it could: \"upgrade\" while a newer agent waits for it to be idle, \"owner\" when its owner asked, \"disk\" while a volume it keeps VMs or caches on is nearly full. Absent or empty otherwise" },
+        "room": { "$ref": "#/$defs/HostRoom", "description": "Present only on a host that takes work on the host itself by compute. host_slots_free is then how many runs of the usual size there is room for" },
         "output_address": { "type": "string", "description": "host:port where this host gives a task's output to a caller that shows the task's secret. Absent unless its owner turned that on" },
         "output_key": { "type": "string", "description": "The public key of the host's output listener: base64 of its SubjectPublicKeyInfo. Present whenever the host keeps task output, whether or not it listens; a caller reading through the relay agrees an encryption key with it" },
         "output_kem_key": { "type": "string", "description": "The host's ML-KEM-768 encapsulation key, base64, made from its output key. Present with output_key; a caller reading through the relay encapsulates a second secret to it, so that the stream is sealed under a post-quantum key exchange as well as P-256" },
@@ -234,7 +258,9 @@
       "description": "What one piece of work used: its VM, or its processes on the host.",
       "properties": {
         "cpu_milliseconds": { "type": "integer", "description": "CPU time, summed over all CPUs" },
-        "memory_peak_bytes": { "type": "integer", "description": "The most memory it held at once, as often as the agent looked" }
+        "memory_peak_bytes": { "type": "integer", "description": "The most memory it held at once, as often as the agent looked" },
+        "whole": { "type": "boolean", "description": "True if the figures are of every process the work started on the host, whichever session or process group it is in. Absent from agents that measured only one process group, and for a VM" },
+        "run_milliseconds": { "type": "integer", "description": "How long the work's process ran, where the agent knows" }
       }
     },
     "WorkSample": {
@@ -243,7 +269,10 @@
       "properties": {
         "assignment_id": { "type": "string" },
         "cpu_milliseconds": { "type": "integer", "description": "CPU time so far, summed over all CPUs: a counter for as long as the work runs" },
-        "memory_bytes": { "type": "integer", "description": "Memory it holds now" }
+        "memory_bytes": { "type": "integer", "description": "Memory it holds now" },
+        "memory_peak_bytes": { "type": "integer", "description": "The most memory it has held at once so far. Absent from agents that do not say" },
+        "whole": { "type": "boolean", "description": "True if the figures are of every process the work started on the host, whichever session or process group it is in. Absent from agents that measured only one process group, and for a VM" },
+        "run_milliseconds": { "type": "integer", "description": "How long the work's process has run, where the agent knows" }
       },
       "required": ["assignment_id", "cpu_milliseconds", "memory_bytes"]
     },

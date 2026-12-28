@@ -93,7 +93,8 @@ type CloudPolicy struct {
 // before any cloud may have it.
 type CloudHostTasks struct {
 	Enabled bool `json:"enabled"`
-	// Max is how much of it this cloud may have at once. Zero means one.
+	// Max is how much of it this cloud may have at once. Zero means one, or the machine's limit
+	// where the machine admits work by compute.
 	Max          int  `json:"max"`
 	GitHubRunner bool `json:"github_runner"`
 }
@@ -164,7 +165,10 @@ func (p Policy) ForCloud(c CloudPolicy) (Policy, error) {
 		return p, fmt.Errorf("policy: host_tasks needs host_tasks in the machine's policy first, which says the account and directory such work runs in")
 	}
 	if c.HostTasks.Enabled {
-		p.HostTasks.Max = min(max(1, c.HostTasks.Max), p.HostTasks.Slots())
+		// A cloud that names no limit has the machine's where the machine goes by compute.
+		if c.HostTasks.Max > 0 || !p.HostTasks.ByCompute() {
+			p.HostTasks.Max = min(max(1, c.HostTasks.Max), p.HostTasks.Slots())
+		}
 		p.HostTasks.GitHubRunner = c.HostTasks.GitHubRunner
 	} else {
 		// Nothing of this cloud runs on the host itself.

@@ -8,49 +8,46 @@ import (
 	"time"
 )
 
-// Process reads one process from /proc. ok is false if it has gone.
-func Process(pid int) (Usage, bool) {
-	b, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
+func readStat(pid string) (stat, bool) {
+	b, err := os.ReadFile(filepath.Join("/proc", pid, "stat"))
 	if err != nil {
-		return Usage{}, false
+		return stat{}, false
 	}
-	s, ok := parseStat(b)
-	if !ok {
-		return Usage{}, false
-	}
-	return s.usage, true
+	return parseStat(b)
 }
 
-// Group reads every process of a process group together.
-func Group(pgid int) (Usage, bool) {
-	entries, err := os.ReadDir("/proc")
+func readOwn(pid int) (own, bool) {
+	s, ok := readStat(strconv.Itoa(pid))
+	return s.own, ok
+}
+
+// readEntries reads the process table.
+func readEntries() ([]entry, bool) {
+	dirs, err := os.ReadDir("/proc")
 	if err != nil {
-		return Usage{}, false
+		return nil, false
 	}
-	var u Usage
-	found := false
-	for _, e := range entries {
-		if _, err := strconv.Atoi(e.Name()); err != nil {
-			continue
-		}
-		b, err := os.ReadFile(filepath.Join("/proc", e.Name(), "stat"))
+	var out []entry
+	for _, d := range dirs {
+		pid, err := strconv.Atoi(d.Name())
 		if err != nil {
 			continue
 		}
-		if s, ok := parseStat(b); ok && s.pgrp == pgid {
-			u.add(s.usage)
-			found = true
+		if s, ok := readStat(d.Name()); ok {
+			out = append(out, entry{id: id{pid: pid, started: s.started}, ppid: s.ppid, pgid: s.pgrp})
 		}
 	}
-	return u, found
+	return out, true
 }
 
 // WithOpenFile is only of use on macOS, where a VM runs in a process of its own.
 func WithOpenFile(comm, suffix string) (int, bool) { return 0, false }
 
 type stat struct {
-	pgrp  int
-	usage Usage
+	ppid, pgrp int
+	// started is when it began, in clock ticks since the machine did.
+	started uint64
+	own     own
 }
 
 // Clock ticks and pages, as every Linux the agent runs on has them.
@@ -60,8 +57,8 @@ const (
 
 var pageSize = uint64(os.Getpagesize())
 
-// parseStat reads /proc/<pid>/stat: pgrp is its 5th field, utime, stime, cutime and cstime its
-// 14th to 17th, rss its 24th. The command name, its 2nd, is in parentheses and may hold
+// parseStat reads /proc/<pid>/stat: ppid and pgrp are its 4th and 5th fields, utime, stime,
+// cutime and cstime its 14th to 17th, starttime its 22nd, rss its 24th. The command name, its 2nd, is in parentheses and may hold
 // spaces, so fields are counted from the last ")".
 func parseStat(b []byte) (stat, bool) {
 	s := string(b)
@@ -80,17 +77,17 @@ func parseStat(b []byte) (stat, bool) {
 		}
 		return uint64(v), true
 	}
-	var v [6]uint64
-	for k, n := range []int{5, 14, 15, 16, 17, 24} {
+	var v [8]uint64
+	for k, n := range []int{4, 5, 14, 15, 16, 17, 22, 24} {
 		x, ok := field(n)
 		if !ok {
 			return stat{}, false
 		}
 		v[k] = x
 	}
-	ticks := v[1] + v[2] + v[3] + v[4]
+	ticks := func(n uint64) time.Duration { return time.Duration(n) * time.Second / ticksPerSecond }
 	return stat{
-		pgrp:  int(v[0]),
-		usage: Usage{CPU: time.Duration(ticks) * time.Second / ticksPerSecond, Memory: v[5] * pageSize},
+		ppid: int(v[0]), pgrp: int(v[1]), started: v[6],
+		own: own{self: ticks(v[2] + v[3]), children: ticks(v[4] + v[5]), memory: v[7] * pageSize},
 	}, true
 }

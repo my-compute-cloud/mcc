@@ -118,6 +118,11 @@ type Options struct {
 	OutputKey *ecdsa.PrivateKey
 	Log       *slog.Logger
 	Resources executor.Resources
+	// MeasureEvery is how often the agent looks at what work on the host uses; zero is
+	// measureEvery (room.go).
+	MeasureEvery time.Duration
+	// machine reads the machine in place of the system, for tests.
+	machine func() machineNow
 	// Now is the clock used for active hours (tests override it).
 	Now func() time.Time
 	// MinBackoff and MaxBackoff bound reconnect delays.
@@ -152,6 +157,8 @@ type assignment struct {
 	reported bool
 	// tl is how long each stage of its start took.
 	tl *timeline
+	// needs is what work on the host itself is expected to use (room.go).
+	needs config.Needs
 	// meter measures what its work uses, once it has a machine and its executor can say.
 	meter *workMeter
 	// machine is what its work was given, once it has a machine and its executor can say.
@@ -185,6 +192,12 @@ type Agent struct {
 	isolationOK bool
 	// warm is the machine's warm VMs; nil without SlotDir.
 	warm *warmPool
+	// busy is how many CPUs the machine keeps busy, on average of late, once busyRead; ticks are
+	// its CPU counters when they were last read (room.go).
+	busy     float64
+	busyRead bool
+	ticks    []protocol.CpuTime
+	ticksAt  time.Time
 }
 
 // cloud is the agent's side of one enrollment: a connection to that cloud's control plane, the
@@ -218,6 +231,9 @@ type cloud struct {
 	// capacityTaken, if set, is called with each capacity read and not yet sent. Tests set it,
 	// holding capacity.
 	capacityTaken func()
+	// roomTold is the room this cloud was last told of, and when.
+	roomTold   room
+	roomToldAt time.Time
 	// tailnet is held while the machine's tailscale is asked or changed, and guards
 	// tailnetTold: what this cloud was last told of it.
 	tailnet     sync.Mutex
@@ -308,6 +324,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	go a.refreshLoop(ctx)
 	go a.diskLoop(ctx)
 	go a.retentionLoop(ctx)
+	go a.measureLoop(ctx)
 	if a.warm != nil {
 		go a.warmLoop(ctx)
 	}
@@ -804,7 +821,12 @@ func (c *cloud) activeTask(name string) int {
 func (c *cloud) declaredTasks() []protocol.TaskCapacity {
 	var out []protocol.TaskCapacity
 	for name, t := range c.policy().Tasks {
-		out = append(out, protocol.TaskCapacity{Name: name, TimeoutSeconds: int(t.Timeout() / time.Second), MaxConcurrent: t.MaxConcurrent, Stdin: t.Stdin})
+		tc := protocol.TaskCapacity{Name: name, TimeoutSeconds: int(t.Timeout() / time.Second), MaxConcurrent: t.MaxConcurrent, Stdin: t.Stdin}
+		if c.byCompute() {
+			n := t.Needed()
+			tc.Needs = protocol.WorkNeeds{CpuMilli: max(1, int(n.CPUCores*1000)), MemoryMb: n.MemoryMB}
+		}
+		out = append(out, tc)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
@@ -854,11 +876,25 @@ func (c *cloud) sendCapacity() {
 	for _, p := range c.o.Executor.GuestPlatforms() {
 		guests = append(guests, protocol.GuestCapacity{Platform: p, Limit: c.guestLimit(p)})
 	}
+	hostTotal, hostFree := c.hostSlots(), c.freeHostSlots()
+	var hostRoom protocol.HostRoom
+	if c.byCompute() {
+		r := c.a.room()
+		// Without a runner or a task there is nothing to have room for, and none is told.
+		if hostFree > 0 || c.hostRoom() == 0 {
+			hostRoom = c.roomReport(r)
+		}
+		hostFree = min(hostFree, r.fits())
+		hostTotal = max(1, c.count(onHost)+hostFree)
+		c.mu.Lock()
+		c.roomTold, c.roomToldAt = r, time.Now()
+		c.mu.Unlock()
+	}
 	outputKey, outputKEMKey := c.outputKeys()
 	m := &protocol.Capacity{
 		Type: protocol.TypeCapacity, SlotsTotal: total, SlotsFree: free, ImagesReady: ready, Accepting: c.accepting(), Guests: guests,
 		ImagesWarm:     c.warmImages(c.connCtxOr()),
-		HostSlotsTotal: c.hostSlots(), HostSlotsFree: c.freeHostSlots(), Tasks: c.declaredTasks(),
+		HostSlotsTotal: hostTotal, HostSlotsFree: hostFree, Room: hostRoom, Tasks: c.declaredTasks(),
 		OutputAddress: c.o.OutputAddress, OutputPin: c.o.OutputPin, OutputKey: outputKey, OutputKemKey: outputKEMKey,
 		Scripts:  c.policy().WorkloadAllowed("script"),
 		Draining: c.Draining(),

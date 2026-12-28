@@ -134,6 +134,11 @@ type Usage struct {
 	// MemoryPeak is the most that was resident at once, where the executor knows it. Zero
 	// leaves it to whoever asks often enough to see it.
 	MemoryPeak uint64
+	// Whole is true for work on the host whose figures are of every process it started, however
+	// far that got from its first one.
+	Whole bool
+	// Ran is how long the work's first process has run, or ran in all, where the executor knows.
+	Ran time.Duration
 }
 
 // Metered is an executor that can say what a machine of its own, or work it runs on the host,

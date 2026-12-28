@@ -431,7 +431,14 @@ func describePolicy(p config.Policy) []string {
 		if p.HostTasks.User == "" {
 			as = "the agent's own account, which can read the agent's key and your files"
 		}
-		out = append(out, fmt.Sprintf("Up to %d runs on the host itself, as %s.", p.HostTasks.Slots(), as))
+		switch n := p.HostTasks.Slots(); {
+		case n == config.NoLimit:
+			out = append(out, fmt.Sprintf("As many runs on the host itself as there is CPU and memory for, as %s.", as))
+		case p.HostTasks.ByCompute():
+			out = append(out, fmt.Sprintf("Up to %d runs on the host itself, while there is CPU and memory for them, as %s.", n, as))
+		default:
+			out = append(out, fmt.Sprintf("Up to %d runs on the host itself, as %s.", n, as))
+		}
 		if p.HostTasks.GitHubRunner {
 			out = append(out, "GitHub Actions jobs may run on the host itself.")
 		}
