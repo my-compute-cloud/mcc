@@ -262,6 +262,8 @@ type Capacity struct {
 	Tasks []TaskCapacity `json:"tasks,omitempty"`
 	// True if this host's owner lets free-form scripts run in its VMs. Absent or false otherwise
 	Scripts bool `json:"scripts,omitempty"`
+	// True while this host drains for an upgrade and for nothing else, and would still take a GitHub job in a VM that work holding the upgrade back may be waiting for: a start marked awaited, of an image it has ready. Absent or false otherwise, and from agents from before it
+	TakesAwaited bool `json:"takes_awaited,omitempty"`
 	// Why this host takes no new work although it could: "upgrade" while a newer agent waits for it to be idle, "owner" when its owner asked, "disk" while a volume it keeps VMs or caches on is nearly full. Absent or empty otherwise
 	Draining string `json:"draining,omitempty"`
 	// Present only on a host that takes work on the host itself by compute. host_slots_free is then how many runs of the usual size there is room for
@@ -440,6 +442,8 @@ type Start struct {
 	// The VM's image. Absent when isolation is host
 	Image    ImageSpec `json:"image,omitzero"`
 	Workload Workload  `json:"workload"`
+	// Work that a task holding back an upgrade may be waiting for. Sent only to a host that says takes_awaited, which takes it although it drains. Absent otherwise
+	Awaited bool `json:"awaited,omitempty"`
 }
 
 type Stop struct {

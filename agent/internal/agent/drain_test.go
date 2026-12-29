@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -311,4 +312,97 @@ func TestAnUpgradeThatIsTakenBackIsNotWaitedFor(t *testing.T) {
 	if f.Running() != 1 {
 		t.Fatal("the work did not survive")
 	}
+}
+
+// awaited is a start the control plane marks as one that work holding back an upgrade may wait for.
+func awaited(m map[string]any) map[string]any {
+	m["awaited"] = true
+	return m
+}
+
+func takesAwaited(takes bool) func(map[string]any) bool {
+	return func(m map[string]any) bool {
+		got, _ := m["takes_awaited"].(bool)
+		return m["type"] == "capacity" && m["accepting"] == false && got == takes
+	}
+}
+
+func refusedForCapacity(t *testing.T, cp *controlPlane, id, why string) {
+	t.Helper()
+	if m := cp.next(status(id, "failed")); m["code"] != "refused_capacity" {
+		t.Fatalf("%s: refused as %v: %v", why, m["code"], m["reason"])
+	}
+}
+
+func TestAnUpgradeLetsTheCIItsWorkWaitsForRunAndThenHappens(t *testing.T) {
+	f := fake.New()
+	f.Block = true
+	a, cp, ctx := startOwned(t, f)
+	path := filepath.Join(t.TempDir(), "mcc-agent")
+	installAgent(t, path, "one")
+	execd := watch(t, a, ctx, path, 0, false)
+
+	cp.send(startMsg("holds"))
+	cp.next(status("holds", "running"))
+	installAgent(t, path, "another")
+	if m := cp.next(takesAwaited(true)); m["draining"] != "upgrade" {
+		t.Fatalf("capacity %v", m)
+	}
+
+	cp.send(startMsg("n1"))
+	refusedForCapacity(t, cp, "n1", "a job that is not awaited")
+	host := awaited(startMsg("n2"))
+	host["isolation"] = "host"
+	cp.send(host)
+	refusedForCapacity(t, cp, "n2", "work on the host itself")
+	missing := awaited(startMsg("n3"))
+	missing["image"] = map[string]any{"name": "missing", "source": "ghcr.io/x/missing", "platform": "darwin"}
+	cp.send(missing)
+	refusedForCapacity(t, cp, "n3", "an image that is not ready")
+
+	cp.send(awaited(startMsg("ci")))
+	cp.next(status("ci", "running"))
+	cp.send(map[string]any{"type": "stop", "assignment_id": "holds"})
+	cp.next(status("holds", "finished"))
+	never(t, execd, 150*time.Millisecond, "switched while the awaited job was running")
+	cp.send(map[string]any{"type": "stop", "assignment_id": "ci"})
+	cp.next(status("ci", "finished"))
+	select {
+	case <-execd:
+	case <-time.After(3 * time.Second):
+		t.Fatal("did not switch once idle")
+	}
+	// It is being replaced: a start that arrives now would be lost with it.
+	cp.send(awaited(startMsg("late")))
+	refusedForCapacity(t, cp, "late", "a start while switching")
+}
+
+func TestOnlyAnUpgradeAloneLetsAwaitedWorkThrough(t *testing.T) {
+	for _, reasons := range [][]string{{DrainOwner}, {DrainDisk}, {DrainUpgrade, DrainOwner}, {DrainUpgrade, DrainDisk}} {
+		t.Run(strings.Join(reasons, "+"), func(t *testing.T) {
+			a, cp, _ := startOwned(t, fake.New())
+			for _, r := range reasons {
+				a.Drain(r)
+			}
+			cp.next(takesAwaited(false))
+			cp.send(awaited(startMsg("a1")))
+			refusedForCapacity(t, cp, "a1", "an awaited job")
+		})
+	}
+	a, _, _ := startOwned(t, fake.New())
+	a.Drain(DrainUpgrade)
+	if !a.clouds[0].takesAwaited() {
+		t.Fatal("an upgrade alone does not let awaited work through")
+	}
+}
+
+func TestAnUpgradeThatFailsLeavesTheAgentTakingWork(t *testing.T) {
+	a, cp, _ := startOwned(t, fake.New())
+	a.Drain(DrainUpgrade)
+	if !a.leaveIfIdle() || a.clouds[0].takesAwaited() {
+		t.Fatal("an idle agent did not settle on leaving")
+	}
+	a.Resume(DrainUpgrade)
+	cp.send(startMsg("after"))
+	cp.next(status("after", "running"))
 }

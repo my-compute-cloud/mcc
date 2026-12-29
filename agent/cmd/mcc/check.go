@@ -226,7 +226,7 @@ func inspect(ctx context.Context, dir string) *report {
 			if act, err := askAgent(ctx, dir, http.MethodGet, "/v1/status"); err == nil {
 				switch act.Draining {
 				case agent.DrainUpgrade:
-					r.warn("draining_for_upgrade", fmt.Sprintf("A newer agent is installed. This one takes no new work and switches to it once idle; %s.", describeWork(act)),
+					r.warn("draining_for_upgrade", fmt.Sprintf("A newer agent is installed. This one takes no new work, but for CI that a task it still runs may wait for, and switches to it once idle; %s.", describeWork(act)),
 						"Nothing to do: it switches by itself. upgrade_wait_minutes in the policy limits how long work may hold it back.")
 				case agent.DrainDisk:
 					r.bad("draining_for_disk", fmt.Sprintf("A volume the agent keeps VMs or caches on is nearly full, so it takes no new work; %s.", describeWork(act)),

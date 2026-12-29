@@ -793,7 +793,8 @@ func (c *cloud) handleStart(ctx context.Context, m protocol.Start) {
 
 	// A start that was already on its way when the agent began to drain. Refused for want of
 	// capacity, which is the refusal the control plane takes elsewhere.
-	if why := c.Draining(); why != "" {
+	// Only a job that what it drains for may be waiting for is taken (drain.go).
+	if why := c.Draining(); why != "" && !c.takesNow(m) {
 		c.log.Info("refusing start: draining", "assignment", m.AssignmentID, "why", why)
 		c.send(&protocol.Status{Type: protocol.TypeStatus, AssignmentID: m.AssignmentID, State: protocol.AgentAssignmentStateFailed, Reason: "refused: this host is draining (" + why + ")", Code: codeRefusedCapacity})
 		return
@@ -826,9 +827,18 @@ func (c *cloud) handleStart(ctx context.Context, m protocol.Start) {
 		as.task = m.Workload.Task
 	}
 	c.mu.Lock()
-	c.assignments[m.AssignmentID] = as
+	leaving := c.a.leaving
+	if !leaving {
+		c.assignments[m.AssignmentID] = as
+	}
 	c.mu.Unlock()
 	c.a.admit.Unlock()
+	if leaving {
+		cancel()
+		c.log.Info("refusing start: switching to another agent", "assignment", m.AssignmentID)
+		c.send(&protocol.Status{Type: protocol.TypeStatus, AssignmentID: m.AssignmentID, State: protocol.AgentAssignmentStateFailed, Reason: "refused: this host is switching to another agent", Code: codeRefusedCapacity})
+		return
+	}
 	// What this cloud took, the others no longer have. Where room goes by compute, this cloud is
 	// told what is left too, and so it is after an urgent run: it cannot count that for itself.
 	for _, other := range c.a.clouds {

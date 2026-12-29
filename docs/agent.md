@@ -187,7 +187,9 @@ Installing a newer agent does not stop the one that is running. The running agen
 that a different one is installed where it was started from, and then:
 
 1. It **drains**: it tells the control plane it takes no new work, and work that was already
-   on its way to it is taken elsewhere.
+   on its way to it is taken elsewhere. The one exception is CI, in a VM, of the repository that
+   a task still running on a draining host is for: the task may be waiting for it, and would
+   otherwise hold the upgrade back for as long as it is let.
 2. It lets what it has finish: jobs, tasks, and an image that is being downloaded.
 3. Once nothing is running it replaces itself with the installed agent, in place. The service
    manager sees nothing happen, so nothing is restarted and no job is lost to an update.

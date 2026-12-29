@@ -186,6 +186,7 @@ type Agent struct {
 	preparing   map[string]string // image source -> the name of an image being fetched from it
 	refreshing  int               // images being refreshed now
 	draining    map[string]bool   // the reasons no new work is taken; see drain.go
+	leaving     bool              // it is about to replace itself, and takes nothing at all; see drain.go
 	runCtx      context.Context   // Run's context, for work started outside a message
 	upgrade     *Upgrade          // how this agent switches versions, once WatchUpgrade runs
 	switches    chan switchTo     // a build its owner asked it to become
@@ -816,9 +817,11 @@ func (c *cloud) hostSlots() int {
 }
 
 func (c *cloud) accepting() bool {
-	if c.Draining() != "" {
-		return false
-	}
+	return c.Draining() == "" && c.willing()
+}
+
+// willing is whether the owner's policy lets this cloud's work run here now, draining aside.
+func (c *cloud) willing() bool {
 	if !c.policy().Active(c.o.Now()) {
 		return false
 	}
@@ -931,7 +934,7 @@ func (c *cloud) sendCapacity() {
 		HostSlotsTotal: hostTotal, HostSlotsFree: hostFree, Room: hostRoom, UrgentFree: urgentFree, Tasks: c.declaredTasks(),
 		OutputAddress: c.o.OutputAddress, OutputPin: c.o.OutputPin, OutputKey: outputKey, OutputKemKey: outputKEMKey,
 		Scripts:  c.policy().WorkloadAllowed("script"),
-		Draining: c.Draining(),
+		Draining: c.Draining(), TakesAwaited: c.takesAwaited(),
 	}
 	if c.capacityTaken != nil {
 		c.capacityTaken()

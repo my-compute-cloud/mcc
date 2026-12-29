@@ -13,6 +13,12 @@ import (
 // A draining agent takes no new work and lets what it has finish. It drains before it
 // switches to a newer version of itself, when the host's owner asks it to, and while its disk
 // is nearly full (disk.go).
+//
+// One thing is still taken while it drains for an upgrade alone. A task may wait for the CI of a
+// pull request it opened, and if every host that runs that CI drains behind such a task, none of
+// them would ever be idle. So the control plane may mark a GitHub job as awaited, and it runs, in
+// a VM, of an image that is ready. The control plane marks none once no task holds the upgrade
+// back, so the agent still comes to be idle.
 
 // Why an agent is draining, as the control plane and `mcc check` are told.
 const (
@@ -41,6 +47,9 @@ func (a *Agent) Resume(reason string) {
 	a.mu.Lock()
 	was := a.draining[reason]
 	delete(a.draining, reason)
+	if reason == DrainUpgrade {
+		a.leaving = false
+	}
 	left := len(a.draining)
 	ctx := a.runCtx
 	a.mu.Unlock()
@@ -79,6 +88,33 @@ func (a *Agent) drainingLocked() string {
 		return DrainOwner
 	}
 	return ""
+}
+
+// takesAwaited reports whether a job marked as awaited is taken although the agent drains.
+func (c *cloud) takesAwaited() bool {
+	c.mu.Lock()
+	upgradeOnly := c.a.draining[DrainUpgrade] && len(c.a.draining) == 1 && !c.a.leaving
+	c.mu.Unlock()
+	return upgradeOnly && c.willing()
+}
+
+// takesNow reports whether this start is one that a draining agent takes.
+func (c *cloud) takesNow(m protocol.Start) bool {
+	if !m.Awaited || m.Isolation == protocol.IsolationHost || m.Workload.Kind != workloadGitHubRunner || !c.takesAwaited() {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.ready[m.Image.Name] // no image is fetched while draining
+}
+
+// leaveIfIdle settles in one step that nothing is running and that nothing more is started, so
+// that no work is taken by an agent that is about to replace itself.
+func (a *Agent) leaveIfIdle() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.leaving = a.idleLocked()
+	return a.leaving
 }
 
 // Idle reports whether the agent has nothing in hand: no work, not even a final status still

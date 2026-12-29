@@ -185,7 +185,7 @@ func (a *Agent) awaitSwitch(ctx context.Context, u Upgrade, running string) bool
 	t := time.NewTicker(min(u.Every, time.Second))
 	defer t.Stop()
 	for {
-		if a.Idle() {
+		if a.leaveIfIdle() {
 			return true
 		}
 		select {
@@ -193,6 +193,9 @@ func (a *Agent) awaitSwitch(ctx context.Context, u Upgrade, running string) bool
 			return false
 		case <-deadline:
 			a.log.Warn("work has held the switch back for as long as the policy allows; stopping it", "waited", u.Wait)
+			a.mu.Lock()
+			a.leaving = true
+			a.mu.Unlock()
 			a.shutdown()
 			return true
 		case <-t.C:

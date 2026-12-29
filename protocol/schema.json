@@ -220,6 +220,7 @@
         "host_slots_free": { "type": "integer" },
         "tasks": { "type": "array", "items": { "$ref": "#/$defs/TaskCapacity" }, "description": "Tasks this host's owner has declared. Absent if none" },
         "scripts": { "type": "boolean", "description": "True if this host's owner lets free-form scripts run in its VMs. Absent or false otherwise" },
+        "takes_awaited": { "type": "boolean", "description": "True while this host drains for an upgrade and for nothing else, and would still take a GitHub job in a VM that work holding the upgrade back may be waiting for: a start marked awaited, of an image it has ready. Absent or false otherwise, and from agents from before it" },
         "draining": { "type": "string", "description": "Why this host takes no new work although it could: \"upgrade\" while a newer agent waits for it to be idle, \"owner\" when its owner asked, \"disk\" while a volume it keeps VMs or caches on is nearly full. Absent or empty otherwise" },
         "room": { "$ref": "#/$defs/HostRoom", "description": "Present only on a host that takes work on the host itself by compute. host_slots_free is then how many runs of the usual size there is room for" },
         "urgent_free": { "type": "integer", "description": "How many more small urgent runs this host takes on itself past its ordinary limits now: past its slots, a task's max_concurrent, its CPUs and the memory its owner keeps free, but not past the memory it has. Absent or 0 when it takes none, and from agents that do not know urgent runs" },
@@ -382,7 +383,8 @@
         "assignment_id": { "type": "string" },
         "isolation": { "$ref": "#/$defs/Isolation" },
         "image": { "$ref": "#/$defs/ImageSpec", "description": "The VM's image. Absent when isolation is host" },
-        "workload": { "$ref": "#/$defs/Workload" }
+        "workload": { "$ref": "#/$defs/Workload" },
+        "awaited": { "type": "boolean", "description": "Work that a task holding back an upgrade may be waiting for. Sent only to a host that says takes_awaited, which takes it although it drains. Absent otherwise" }
       },
       "required": ["assignment_id", "workload"]
     },
