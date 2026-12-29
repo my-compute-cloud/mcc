@@ -272,7 +272,7 @@ func TestATaskInAVMIsGivenItsCacheAsAShare(t *testing.T) {
 	if !shared.Writable || shared.Path != filepath.Join(p.CacheDir, "data", "github.com+acme+app") {
 		t.Fatalf("the VM was given %+v", shared)
 	}
-	script := f.Scripts["v1"]
+	script := f.Script("v1")
 	for _, want := range []string{`ln -sfn '/Volumes/My Shared Files/mcc-cache' "$HOME/.mcc-cache"`, `export MCC_CACHE_DIR="$HOME/.mcc-cache"`, "\nmcc_rust_cache link"} {
 		if !strings.Contains(script, want) {
 			t.Errorf("want %q in the task's entry command:\n%s", want, script)
@@ -285,7 +285,7 @@ func TestATaskInAVMIsGivenItsCacheAsAShare(t *testing.T) {
 	// A request that names no repository still runs, with no share.
 	cp.send(vmTaskStart("v2", "agent", "", map[string]string{"REPO": "acme/.."}))
 	cp.next(status("v2", "finished"))
-	if _, _, opts := f.Given("v2"); len(opts.SharedDirs) != 0 || strings.Contains(f.Scripts["v2"], "MCC_CACHE_DIR") {
+	if _, _, opts := f.Given("v2"); len(opts.SharedDirs) != 0 || strings.Contains(f.Script("v2"), "MCC_CACHE_DIR") {
 		t.Errorf("a run that names no repository was given %+v", opts.SharedDirs)
 	}
 }

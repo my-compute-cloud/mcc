@@ -119,6 +119,11 @@ type warmPool struct {
 	// a slot is given a clone of: a clone cannot cross volumes.
 	root string
 
+	// refilling is held from working out what is wanted until the VMs are brought to it, so that
+	// a refill that began before the wants changed cannot undo what a later one did. It is taken
+	// before mu.
+	refilling sync.Mutex
+
 	mu sync.Mutex
 	// vms are booting or ready, and not yet given to a job.
 	vms []*warmVM
@@ -437,6 +442,7 @@ func (w *warmPool) refill() {
 	if ctx == nil || ctx.Err() != nil {
 		return
 	}
+	w.refilling.Lock()
 	wanted := w.a.wanted(ctx)
 
 	w.mu.Lock()
@@ -471,6 +477,7 @@ func (w *warmPool) refill() {
 		}
 	}
 	w.mu.Unlock()
+	w.refilling.Unlock()
 
 	for _, vm := range surplus {
 		go func() {

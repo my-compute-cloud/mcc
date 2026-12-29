@@ -3,6 +3,7 @@
 package agent
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -128,7 +130,7 @@ func TestAWarmVMIsTiedToNoRepositoryUntilAJobIsGivenIt(t *testing.T) {
 
 	var sawCache bool
 	var mu sync.Mutex
-	w.f.During = func(h executor.Handle, script string) {
+	w.f.SetDuring(func(h executor.Handle, script string) {
 		if script == warmUpScript {
 			return
 		}
@@ -137,7 +139,7 @@ func TestAWarmVMIsTiedToNoRepositoryUntilAJobIsGivenIt(t *testing.T) {
 		b, err := os.ReadFile(filepath.Join(slot.Path, slotCache, "earlier"))
 		sawCache = err == nil && string(b) == "from an earlier job"
 		_ = os.WriteFile(filepath.Join(slot.Path, slotCache, "built"), []byte("by this job"), 0o644)
-	}
+	})
 	m := startMsg("a1")
 	m["workload"].(map[string]any)["jit_config"] = jitFor("https://github.com/acme/one")
 	w.cp.send(m)
@@ -146,7 +148,7 @@ func TestAWarmVMIsTiedToNoRepositoryUntilAJobIsGivenIt(t *testing.T) {
 	if slices.Contains(func() []string { s, _ := w.f.Snapshot(); return s }(), "a1") {
 		t.Fatal("the job had a VM booted for it although one was warm")
 	}
-	if w.f.Stdin[warm] != jitFor("https://github.com/acme/one")+"\n" {
+	if _, stdin, _ := w.f.Given(warm); stdin != jitFor("https://github.com/acme/one")+"\n" {
 		t.Fatal("the job's runner configuration did not reach the warm VM")
 	}
 	mu.Lock()
@@ -194,6 +196,68 @@ func TestAJobWithNoWarmVMOfItsImageStopsOneToMakeRoom(t *testing.T) {
 	waitFor(t, "the warm VMs back", func() bool { return w.f.Running() == 2 })
 }
 
+// heldVersions holds one question about an image's version, once armed, until it is let go.
+type heldVersions struct {
+	*fake.Fake
+	armed      atomic.Bool
+	asked, let chan struct{}
+}
+
+func (h *heldVersions) BaseVersion(ctx context.Context, img protocol.ImageSpec) string {
+	if h.armed.CompareAndSwap(true, false) {
+		close(h.asked)
+		<-h.let
+	}
+	return h.Fake.BaseVersion(ctx, img)
+}
+
+// A refill that worked out what is wanted before a new configuration, and acts on it after,
+// does not stop the VMs the new one asked for.
+func TestARefillFromBeforeAConfigurationStopsNoneOfItsWarmVMs(t *testing.T) {
+	f := fake.New()
+	f.Late = true
+	h := &heldVersions{Fake: f, asked: make(chan struct{}), let: make(chan struct{})}
+	cp, _, _, a := startTheAgent(t, config.DefaultPolicy(), f, func(o *Options) {
+		o.Executor = h
+		o.SlotDir = filepath.Join(t.TempDir(), "slots")
+	})
+	<-cp.hellos
+	ask := func(n int) {
+		cp.send(map[string]any{
+			"type":   "config",
+			"pools":  []protocol.PoolConfig{{Name: "mac", Label: "mcc-macos", Image: image.Name}},
+			"images": []protocol.ImageSpec{warmOf(image, n)},
+		})
+	}
+	has := func(n int) bool {
+		a.warm.mu.Lock()
+		defer a.warm.mu.Unlock()
+		return len(a.warm.vms) == n && f.Running() == n
+	}
+	ask(1)
+	waitFor(t, "a warm VM", func() bool { return has(1) })
+
+	h.armed.Store(true)
+	acted := make(chan struct{})
+	go func() {
+		a.warm.refill() // knows of one
+		close(acted)
+	}()
+	<-h.asked
+	ask(2)
+	// The refill for two either waits for the one held or, wrongly, goes ahead of it.
+	for end := time.Now().Add(200 * time.Millisecond); time.Now().Before(end) && !has(2); {
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(h.let)
+	<-acted
+	waitFor(t, "two warm VMs", func() bool { return has(2) })
+	if ids := warmIDs(f); len(ids) != 2 {
+		_, stopped := f.Snapshot()
+		t.Fatalf("booted %v and stopped %v to have two", ids, stopped)
+	}
+}
+
 // VMs that no warm VM would do for (a job of an image that keeps none warm, and scripts, which
 // are booted without a slot) also make room among warm VMs: max_vms counts both, and Apple's
 // limit counts every macOS guest.
@@ -230,7 +294,11 @@ func TestAVMNoWarmVMWouldDoForStopsAWarmVMToMakeRoom(t *testing.T) {
 			w.cp.send(c.msg)
 			w.cp.next(status("b1", "finished"))
 
-			if n := w.f.RunningAtStart["b1"]; n > 1 {
+			n, ok := w.f.RunningAtStart("b1")
+			if !ok {
+				t.Fatal("the VM was not started")
+			}
+			if n > 1 {
 				t.Fatalf("the VM started beside %d others, on a host of max_vms 2", n)
 			}
 			_, stopped := w.f.Snapshot()

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +20,15 @@ func stagesOf(m map[string]any) string {
 	return strings.Join(names, " ")
 }
 
+// beforeTheMachine matches the agent's own stages before the machine's. With nothing to prepare or
+// share each is normally too short to be kept, but on a slow machine any of them may not be.
+const beforeTheMachine = `^(prepare )?(shares )?(start )?`
+
+var (
+	stagesWithRunning = regexp.MustCompile(beforeTheMachine + `clone boot$`)
+	stagesAtTheEnd    = regexp.MustCompile(beforeTheMachine + `clone boot runner_copy nix_setup runner_connect job_wait$`)
+)
+
 // What a job waited for on the way to its runner is told to the control plane stage by stage:
 // the machine's stages with "running", and those in the guest with the last status.
 func TestTheStagesOfAStartAreReported(t *testing.T) {
@@ -35,11 +45,11 @@ func TestTheStagesOfAStartAreReported(t *testing.T) {
 	cp.send(startMsg("a1"))
 
 	running := cp.next(status("a1", "running"))
-	if got := stagesOf(running); got != "clone boot" {
+	if got := stagesOf(running); !stagesWithRunning.MatchString(got) {
 		t.Fatalf("stages with running: %q", got)
 	}
 	finished := cp.next(status("a1", "finished"))
-	if got := stagesOf(finished); got != "clone boot runner_copy nix_setup runner_connect job_wait" {
+	if got := stagesOf(finished); !stagesAtTheEnd.MatchString(got) {
 		t.Fatalf("stages with the last status: %q", got)
 	}
 	for _, s := range finished["timings"].([]any) {

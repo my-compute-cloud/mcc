@@ -25,8 +25,8 @@ type Fake struct {
 	Scripts map[string]string
 	// Options records what each machine was started with, by assignment.
 	Options map[string]executor.StartOptions
-	// RunningAtStart records how many machines were running when each was started.
-	RunningAtStart map[string]int
+	// runningAtStart records how many machines were running when each was started.
+	runningAtStart map[string]int
 
 	// JobDuration is how long Exec "runs" after taking a job. Zero exits immediately.
 	JobDuration time.Duration
@@ -80,7 +80,7 @@ func (f *Fake) Usage(h executor.Handle) (executor.Usage, bool) {
 }
 
 func New() *Fake {
-	return &Fake{commands: map[string][]string{}, prepared: map[string]bool{}, vms: map[string]executor.Handle{}, Stdin: map[string]string{}, Options: map[string]executor.StartOptions{}, Scripts: map[string]string{}, RunningAtStart: map[string]int{}, TakeJob: true}
+	return &Fake{commands: map[string][]string{}, prepared: map[string]bool{}, vms: map[string]executor.Handle{}, Stdin: map[string]string{}, Options: map[string]executor.StartOptions{}, Scripts: map[string]string{}, runningAtStart: map[string]int{}, TakeJob: true}
 }
 
 func (f *Fake) Prepare(_ context.Context, image protocol.ImageSpec) error {
@@ -125,7 +125,7 @@ func (f *Fake) Start(ctx context.Context, id string, image protocol.ImageSpec, o
 	time.Sleep(f.Pace)
 	opts.BeginStage("boot")
 	time.Sleep(f.Pace)
-	f.RunningAtStart[id] = len(f.vms)
+	f.runningAtStart[id] = len(f.vms)
 	f.vms[id] = h
 	f.Started = append(f.Started, id)
 	return h, nil
@@ -160,6 +160,10 @@ func (f *Fake) Exec(ctx context.Context, h executor.Handle, c executor.Command) 
 	for _, line := range f.Says {
 		time.Sleep(f.Pace)
 		fmt.Fprintln(out, line)
+		// Into a pipe, a write of nothing waits for the next read, which the reader comes to only
+		// once it has dealt with the line. So Pace passes between what it makes of one line and
+		// of the next, however slow the machine is.
+		_, _ = out.Write(nil)
 	}
 	time.Sleep(f.Pace)
 	f.mu.Lock()
@@ -213,6 +217,22 @@ func (f *Fake) Running() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return len(f.vms)
+}
+
+// RunningAtStart is how many machines were running when the one for an assignment was started,
+// and whether it was started at all.
+func (f *Fake) RunningAtStart(id string) (int, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n, ok := f.runningAtStart[id]
+	return n, ok
+}
+
+// SetDuring sets During while machines may be running.
+func (f *Fake) SetDuring(during func(h executor.Handle, script string)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.During = during
 }
 
 func (f *Fake) LateShares(image protocol.ImageSpec) bool {

@@ -90,7 +90,8 @@ func TestJobsGetTheHostsNixStoreReadOnly(t *testing.T) {
 
 	cp.send(startMsg("n1"))
 	cp.next(status("n1", "finished"))
-	shares := f.Options["n1"].SharedDirs
+	_, _, opts := f.Given("n1")
+	shares := opts.SharedDirs
 	store, state := shares[nixStoreShare], shares[nixStateShare]
 	if store.Path != filepath.Join(n.Dir, "store") || store.Writable {
 		t.Fatalf("store share %+v", store)
@@ -108,8 +109,8 @@ func TestJobsGetTheHostsNixStoreReadOnly(t *testing.T) {
 	m["workload"] = map[string]any{"kind": "script", "script": "true"}
 	cp.send(m)
 	cp.next(func(m map[string]any) bool { return m["type"] == "status" && m["assignment_id"] == "n2" })
-	if got := f.Options["n2"].SharedDirs; len(got) != 0 {
-		t.Fatalf("a script was given %+v", got)
+	if _, _, opts := f.Given("n2"); len(opts.SharedDirs) != 0 {
+		t.Fatalf("a script was given %+v", opts.SharedDirs)
 	}
 }
 

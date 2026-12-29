@@ -260,8 +260,8 @@ func TestJobLifecycle(t *testing.T) {
 	if len(started) != 1 || stopped[len(stopped)-1] != "a1" || f.Running() != 0 {
 		t.Fatalf("VM not cleaned up: started=%v stopped=%v", started, stopped)
 	}
-	if f.Stdin["a1"] != "secret-jit\n" {
-		t.Fatalf("JIT config not passed on stdin: %q", f.Stdin["a1"])
+	if _, stdin, _ := f.Given("a1"); stdin != "secret-jit\n" {
+		t.Fatalf("JIT config not passed on stdin: %q", stdin)
 	}
 }
 
@@ -451,7 +451,8 @@ func TestJobsGetTheirRepositorysCache(t *testing.T) {
 		m["workload"].(map[string]any)["jit_config"] = jit
 		cp.send(m)
 		cp.next(status(id, "finished"))
-		return f.Options[id]
+		_, _, opts := f.Given(id)
+		return opts
 	}
 	one := run("c1", jitFor("https://github.com/acme/one"))
 	two := run("c2", jitFor("https://github.com/acme/two"))
