@@ -3,6 +3,8 @@ package agent
 import (
 	"context"
 	"errors"
+	"io"
+	"log/slog"
 	"slices"
 	"sync"
 	"testing"
@@ -213,5 +215,74 @@ func TestATailnetSectionAddedChangedOrRemovedWhileRunningTakesEffect(t *testing.
 	cp.next(isType("capacity"))
 	if j := ts.joined(); len(j) != 0 {
 		t.Fatalf("joined: %v", j)
+	}
+}
+
+// onLog calls do with each message that is logged, before the logging goes on.
+type onLog struct {
+	slog.Handler
+	do func(msg string)
+}
+
+func (h onLog) Handle(_ context.Context, r slog.Record) error { h.do(r.Message); return nil }
+func (h onLog) WithAttrs([]slog.Attr) slog.Handler            { return h }
+func (h onLog) WithGroup(string) slog.Handler                 { return h }
+
+// A report before the policy would be lost on the control plane: it sends a key only to a host it
+// knows is to be on the tailnet, and the agent does not say again what has not changed.
+func TestTheCloudIsToldOfATailnetSectionBeforeHowTailscaleIs(t *testing.T) {
+	policy := config.DefaultPolicy()
+	ts := &fakeTailscale{state: protocol.Tailnet{State: "needs_login"}}
+	var a *Agent
+	var cp *controlPlane
+	cp, _, _, a = startTheAgent(t, policy, fake.New(), func(o *Options) {
+		o.Tailnet = ts
+		o.Log = slog.New(onLog{slog.NewTextHandler(io.Discard, nil), func(msg string) {
+			if msg != "policy changed; new work goes by it" {
+				return
+			}
+			// The policy is in force and the cloud has not been told. The loop looks now.
+			a.clouds[0].wakeTailnet()
+			time.Sleep(200 * time.Millisecond)
+		}})
+	})
+	<-cp.hellos
+	cp.next(isType("capacity"))
+
+	on := policy
+	on.Tailnet = &config.Tailnet{Routes: []string{"192.168.1.0/24"}}
+	a.ApplyPolicy(PolicyChange{Machine: on, Clouds: map[string]config.Policy{config.DefaultCloud: on}, Resources: a.resources()})
+	either := func(m map[string]any) bool { return m["type"] == "policy" || m["type"] == "tailnet" }
+	if m := cp.next(either); m["type"] != "policy" {
+		t.Fatalf("told first: %v", m)
+	}
+	if m := cp.next(either); m["type"] != "tailnet" || m["state"] != "needs_login" {
+		t.Fatalf("told next: %v", m)
+	}
+}
+
+func TestAPolicyChangedWhileConnectingIsToldOnceConnected(t *testing.T) {
+	policy := config.DefaultPolicy()
+	ts := &fakeTailscale{state: protocol.Tailnet{State: "needs_login"}}
+	cp, _, _, a := startTheAgent(t, policy, fake.New(), func(o *Options) { o.Tailnet = ts })
+	<-cp.hellos
+	cp.next(isType("capacity"))
+
+	// The next hello says the old policy, and the new one comes before the answer to it.
+	on := policy
+	on.Tailnet = &config.Tailnet{Routes: []string{"192.168.1.0/24"}}
+	change := func(protocol.Hello) {
+		a.ApplyPolicy(PolicyChange{Machine: on, Clouds: map[string]config.Policy{config.DefaultCloud: on}, Resources: a.resources()})
+	}
+	cp.beforeWelcome.Store(&change)
+	cp.dropConnection()
+	if h := <-cp.hellos; h.Policy.Tailnet.Routes != nil {
+		t.Fatalf("hello: %+v", h.Policy.Tailnet)
+	}
+	if p := cp.next(isType("policy"))["policy"].(map[string]any); p["tailnet"] == nil {
+		t.Fatalf("told %v", p)
+	}
+	if m := cp.next(isType("tailnet")); m["state"] != "needs_login" {
+		t.Fatalf("report: %v", m)
 	}
 }

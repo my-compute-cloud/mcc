@@ -247,6 +247,11 @@ type cloud struct {
 	tailnetTold string
 	// tailnetWake asks the tailnet loop to look again now: the policy changed.
 	tailnetWake chan struct{}
+	// tailnetKnown is whether the policy the cloud was last told puts this machine on its
+	// tailnet. Until it does, the cloud is told nothing of tailscale: it would make nothing of it.
+	tailnetKnown atomic.Bool
+	// policyTelling is held while the cloud is told a policy, so that the last told is the latest.
+	policyTelling sync.Mutex
 }
 
 func New(o Options) *Agent {
@@ -459,6 +464,7 @@ func (c *cloud) session(ctx context.Context) error {
 		return err
 	}
 	reports := c.reports()
+	inHello := c.a.live.Load()
 	hello := protocol.Hello{
 		Type:         protocol.TypeHello,
 		HostID:       c.o.HostID,
@@ -467,9 +473,9 @@ func (c *cloud) session(ctx context.Context) error {
 		Platform:     protocol.Platform{OS: runtime.GOOS, Arch: runtime.GOARCH},
 		Signature:    c.o.Identity.SignHello(ch.Nonce, c.o.HostID),
 		Assignments:  reports,
-		// The policy is read when the agent starts and a change to it restarts the agent, so
-		// what each connection opens with is the policy in force. Each cloud is told the policy
-		// that governs its own work here, and nothing of what another cloud may do.
+		// The policy in force; one that changes before we are connected is told below. Each cloud
+		// is told the policy that governs its own work here, and nothing of what another cloud
+		// may do.
 		Policy: c.policyReport(),
 	}
 	if err := write(sctx, conn, &hello); err != nil {
@@ -492,6 +498,7 @@ func (c *cloud) session(ctx context.Context) error {
 	if err := json.Unmarshal(raw, &w); err != nil {
 		return err
 	}
+	c.tailnetKnown.Store(hello.Policy.Tailnet.Routes != nil)
 	c.log.Info("connected to control plane", "server", c.o.ServerURL, "tenant", w.TenantID, "protocol", w.Version)
 
 	c.mu.Lock()
@@ -502,6 +509,10 @@ func (c *cloud) session(ctx context.Context) error {
 	// send its final status on.
 	c.toldEnded(reports)
 	c.sendEnded()
+	// Nor was there one to tell a policy on that changed since.
+	if c.a.live.Load() != inHello {
+		c.sendPolicy()
+	}
 	defer func() {
 		c.mu.Lock()
 		c.conn = nil

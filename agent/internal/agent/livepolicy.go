@@ -79,5 +79,10 @@ func (a *Agent) ApplyPolicy(ch PolicyChange) {
 
 // sendPolicy tells this cloud's control plane the policy the host runs under now.
 func (c *cloud) sendPolicy() {
-	c.send(&protocol.Policy{Type: protocol.TypePolicy, Policy: c.policyReport()})
+	c.policyTelling.Lock()
+	defer c.policyTelling.Unlock()
+	p := c.policyReport()
+	if c.send(&protocol.Policy{Type: protocol.TypePolicy, Policy: p}) {
+		c.tailnetKnown.Store(p.Tailnet.Routes != nil)
+	}
 }

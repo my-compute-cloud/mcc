@@ -53,9 +53,11 @@ func (c *cloud) tailnetLoop(ctx context.Context) {
 		c.tailnet.Lock()
 		defer c.tailnet.Unlock()
 		p := c.tailnetPolicy()
-		if p == nil {
+		if p == nil || !c.tailnetKnown.Load() {
 			// Not, or no longer, on this cloud's tailnet: the agent leaves tailscale as it is,
-			// and says nothing of it.
+			// and says nothing of it. Nor does it before the cloud was told of the section: a
+			// cloud that does not know of it sends no key, and what has not changed since is not
+			// said again. Telling it wakes this loop.
 			synced, c.tailnetTold = nil, ""
 			return
 		}
