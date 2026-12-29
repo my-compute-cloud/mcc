@@ -31,6 +31,19 @@ const (
 	tellRoomEvery = time.Minute
 )
 
+// An urgent run is one someone waits for. A host that is full by its owner's limits still takes a
+// few small ones: past its slots, a task's max_concurrent and its CPUs, and out of the memory its
+// owner keeps free, but never past the memory there is. The control plane plans by the same
+// figures (control-plane/src/scheduler/room.ts).
+const (
+	// urgentRuns is how many it may have at once for that. Every small urgent run here counts,
+	// whether or not there was ordinary room for it.
+	urgentRuns = 2
+	// urgentCores and urgentMemoryMB are the most a small one may need.
+	urgentCores    = 1
+	urgentMemoryMB = 2048
+)
+
 // smooth moves an average towards what was seen over the last dt.
 func smooth(average, seen float64, dt time.Duration) float64 {
 	return average + (seen-average)*(1-math.Exp(-dt.Seconds()/smoothOver.Seconds()))
@@ -62,6 +75,8 @@ type room struct {
 	cores    float64
 	memory   int64 // bytes; below 0 when more is promised than there is
 	pressure string
+	// reserve is how much memory the owner has kept out of the above.
+	reserve int64
 	// idle is true when the machine has no work at all. Then it takes one run however much that
 	// is said to need: there is nothing to wait for that would make more room.
 	idle bool
@@ -72,7 +87,8 @@ type room struct {
 // is spoken for, whether it runs a job or is warm and waits for one. What its guest does with the
 // CPU is in the machine's reading, as is everything else that is not the agent's.
 func roomFor(m machineNow, h config.HostTasks, runs, vms []holding, idle bool) room {
-	memory := int64(m.available) - int64(h.MemoryReserve(m.total))
+	reserve := int64(h.MemoryReserve(m.total))
+	memory := int64(m.available) - reserve
 	cores, other := float64(m.cpus)*h.Overcommit(), m.busy
 	for _, r := range runs {
 		memory -= r.growth()
@@ -82,7 +98,7 @@ func roomFor(m machineNow, h config.HostTasks, runs, vms []holding, idle bool) r
 	for _, v := range vms {
 		memory -= v.growth()
 	}
-	return room{cores: cores - max(0, other), memory: memory, pressure: m.pressure, idle: idle}
+	return room{cores: cores - max(0, other), memory: memory, reserve: reserve, pressure: m.pressure, idle: idle}
 }
 
 func (r room) short() bool { return r.pressure == "warning" || r.pressure == "critical" }
@@ -207,6 +223,38 @@ func (c *cloud) noHostRoom(w protocol.Workload) string {
 	return ""
 }
 
+// smallUrgent reports whether a run is urgent and needs little enough to go past a host's limits.
+func (c *cloud) smallUrgent(w protocol.Workload) bool {
+	n := c.needed(w)
+	return w.Urgent && n.CPUCores <= urgentCores && n.MemoryMB <= urgentMemoryMB
+}
+
+// urgentLeft is how many more small urgent runs may be on this host for one to go past its
+// limits, memory aside.
+func (c *cloud) urgentLeft() int {
+	if c.hostSlots() <= 0 || c.a.policy().HostTasks.Slots() <= 0 {
+		return 0
+	}
+	return max(0, urgentRuns-c.a.count(func(as *assignment) bool { return as.urgent }))
+}
+
+// takesUrgent reports whether a run that finds no ordinary room is taken all the same.
+func (c *cloud) takesUrgent(w protocol.Workload) bool {
+	if !c.smallUrgent(w) || c.urgentLeft() == 0 {
+		return false
+	}
+	r := c.a.room()
+	return !r.short() && int64(c.needed(w).MemoryMB)<<20 <= r.memory+r.reserve
+}
+
+// urgentFree is how many small urgent runs of any size the host would take past its limits now.
+func (c *cloud) urgentFree(r room) int {
+	if r.short() || len(c.policy().Tasks) == 0 {
+		return 0
+	}
+	return max(0, min(c.urgentLeft(), int((r.memory+r.reserve)/(urgentMemoryMB<<20))))
+}
+
 // roomReport is what the control plane is told of the room, with the work of its own that the
 // figures already take account of: what it sent since, it subtracts itself.
 func (c *cloud) roomReport(r room) protocol.HostRoom {
@@ -256,7 +304,7 @@ func (a *Agent) measureLoop(ctx context.Context) {
 			}
 		}
 		for _, c := range a.clouds {
-			if c.byCompute() && c.roomDrifted(a.room()) {
+			if c.hostSlots() > 0 && c.roomDrifted(a.room()) {
 				c.sendCapacity()
 			}
 		}
@@ -308,12 +356,19 @@ func busyShare(before, after []protocol.CpuTime) (float64, bool) {
 // roomDrifted reports whether the room differs from what this cloud was last told by enough to
 // say so again.
 func (c *cloud) roomDrifted(r room) bool {
+	byCompute, urgent := c.byCompute(), c.urgentFree(r)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	was := c.roomTold
+	was, since := c.roomTold, time.Since(c.roomToldAt)
+	if urgent != c.urgentTold && since >= tellRoomEvery {
+		return true
+	}
+	if !byCompute {
+		return false
+	}
 	if r.pressure != was.pressure || r.idle != was.idle {
 		return true
 	}
-	return time.Since(c.roomToldAt) >= tellRoomEvery &&
+	return since >= tellRoomEvery &&
 		(math.Abs(r.cores-was.cores) >= 0.25 || math.Abs(float64(r.memory-was.memory)) >= 512<<20)
 }

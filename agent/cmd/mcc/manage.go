@@ -761,10 +761,14 @@ type taskView struct {
 	Code     *string           `json:"code"`
 	Reason   *string           `json:"reason"`
 	// Placement says why the task went to its host, or why it is still waiting.
-	Placement *string   `json:"placement"`
-	HostID    *string   `json:"host_id"`
-	Created   time.Time `json:"created_at"`
+	Placement *string `json:"placement"`
+	HostID    *string `json:"host_id"`
+	// Urgent is nil from a control plane that does not know urgent tasks.
+	Urgent  *bool     `json:"urgent"`
+	Created time.Time `json:"created_at"`
 }
+
+func (t taskView) urgent() bool { return t.Urgent != nil && *t.Urgent }
 
 func (t taskView) what() string {
 	if t.Task != nil {
@@ -790,7 +794,7 @@ func (p params) Set(v string) error {
 }
 
 func task(args []string) error {
-	const usage = "mcc task list | show TASK | cancel TASK | run --pool POOL (NAME [--param KEY=VALUE]... | --script FILE) [--timeout SECONDS] [--cpu-cores N --memory-mb N] [--wait]"
+	const usage = "mcc task list | show TASK | cancel TASK | run --pool POOL (NAME [--param KEY=VALUE]... | --script FILE) [--timeout SECONDS] [--cpu-cores N --memory-mb N] [--urgent] [--wait]"
 	if len(args) == 0 {
 		return errors.New("usage: " + usage)
 	}
@@ -800,6 +804,7 @@ func task(args []string) error {
 	timeout := fs.Int("timeout", 0, "seconds it may run; the host's own limit still applies")
 	cpuCores := fs.Float64("cpu-cores", 0, "CPUs it is expected to use on average, for a host that takes work by compute; goes with --memory-mb")
 	memoryMB := fs.Int("memory-mb", 0, "memory it is expected to use at its peak, in MB; goes with --cpu-cores")
+	urgent := fs.Bool("urgent", false, "someone waits for its answer: place it before other tasks, and on a full host if it needs little")
 	wait := fs.Bool("wait", false, "wait for it to end, and exit as it did")
 	p := params{}
 	fs.Var(p, "param", "a parameter for a declared task, KEY=VALUE; may be repeated")
@@ -810,6 +815,9 @@ func task(args []string) error {
 	defer cancel()
 	show := func(t taskView) {
 		fmt.Printf("%s  %s in %s: %s", t.ID, t.what(), t.Pool, t.State)
+		if t.urgent() {
+			fmt.Print(", urgent")
+		}
 		if t.ExitCode != nil {
 			fmt.Printf(", exit code %d", *t.ExitCode)
 		}
@@ -834,7 +842,7 @@ func task(args []string) error {
 			fmt.Println("No tasks have been asked for.")
 			return nil
 		}
-		table("ID\tTASK\tPOOL\tSTATE\tEXIT\tASKED", func(w io.Writer) {
+		table("ID\tTASK\tPOOL\tSTATE\tEXIT\tURGENT\tASKED", func(w io.Writer) {
 			for _, t := range tasks {
 				exit := "-"
 				if t.ExitCode != nil {
@@ -842,7 +850,11 @@ func task(args []string) error {
 				} else if t.Code != nil && *t.Code != "" {
 					exit = *t.Code
 				}
-				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", t.ID, t.what(), t.Pool, t.State, exit, ago(&t.Created))
+				urgent := "-"
+				if t.urgent() {
+					urgent = "yes"
+				}
+				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", t.ID, t.what(), t.Pool, t.State, exit, urgent, ago(&t.Created))
 			}
 		})
 		return nil
@@ -898,6 +910,9 @@ func task(args []string) error {
 			}
 			body["needs"] = map[string]any{"cpu_cores": *cpuCores, "memory_mb": *memoryMB}
 		}
+		if *urgent {
+			body["urgent"] = true
+		}
 		// The secret that opens the task's output on its host is the caller's; only its hash is sent.
 		if secret := os.Getenv("MCC_TASK_SECRET"); secret != "" {
 			sum := sha256.Sum256([]byte(secret))
@@ -908,6 +923,9 @@ func task(args []string) error {
 		quiet.json = k.json && !*wait
 		if err := quiet.send(http.MethodPost, "/api/v1/tasks", body, &t); err != nil {
 			return err
+		}
+		if *urgent && t.Urgent == nil {
+			fmt.Fprintln(os.Stderr, "This control plane does not know urgent tasks: it waits its turn like any other.")
 		}
 		if !*wait {
 			if !k.json {

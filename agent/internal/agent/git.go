@@ -21,14 +21,30 @@ package agent
 //     objects too: libgit2 reads only that file, and Nix (a flake's git+file inputs) and cargo
 //     read repositories with libgit2. The template starts as a copy of the one git would
 //     otherwise use, made writable: git copies its modes, and Nix's is read-only.
+//   - PATH gets a git of the store's own in front (.mcc-git-bin), which runs the real one and
+//     recovers from what a shallow seed can do to a fetch; see below.
 //
 // A server takes a have to mean the whole history of that commit. A commit kept from a shallow
 // checkout, actions/checkout's default, has none of its history in the store, and offered to a
 // fetch that takes history it would leave that history out: the fetch succeeds and the
 // repository is broken. So such a commit is listed only to a fetch of depth 1, which takes no
-// history and wants only the trees; the command tells by the arguments of the git that runs it.
-// Every other fetch is offered only commits whose whole history the store has. Anything that
-// cannot tell is offered only those.
+// history; the command tells by the arguments of the git that runs it. Every other fetch is
+// offered only commits whose whole history the store has. Anything that cannot tell is offered
+// only those.
+//
+// A fetch of depth 1 still wants one commit, and when that commit is itself in the history of
+// a listed one, the server leaves it out too, and the fetch fails ("remote did not send all
+// necessary objects"). A pull request's test merge is the usual case: its parent is the tip of
+// the default branch, which the next push run checks out. Two things keep a checkout from
+// failing by it:
+//
+//   - A seed is withheld when the fetch names, by hash, one of its parents. The seeds that
+//     are left still save the download.
+//   - The parents are all that the store knows of a shallow seed's history, and a fetch may
+//     name a branch or a tag, so the rest cannot be told beforehand. The git in front runs a
+//     fetch of depth 1 again, with nothing listed, when it failed after seeds were listed to
+//     it. Shallow seeds are listed only to a git that runs under that one (MCC_GIT_SEEDS), so
+//     a git reached some other way downloads more and never fails by them.
 //
 // mcc_git_keep, when the runner has exited, adds to the store what the job's checkouts under
 // the runner's work folder (its argument) fetched, and records each one's checked-out commit:
@@ -42,7 +58,7 @@ package agent
 const gitStore = `mcc_git_store() {
   [ -n "${MCC_CACHE_DIR:-}" ] && command -v git >/dev/null 2>&1 || return 0
   local store="$MCC_CACHE_DIR/git/objects.git" refs="$1/.mcc-alternate-refs" n
-  local template="$1/.mcc-git-template" from
+  local template="$1/.mcc-git-template" from bin="$1/.mcc-git-bin" real
   if [ ! -d "$store/objects/pack" ]; then
     mkdir -p "$MCC_CACHE_DIR/git" 2>/dev/null || return 0
     git init -q --bare "$store" >/dev/null 2>&1 || true
@@ -52,14 +68,16 @@ const gitStore = `mcc_git_store() {
 #!/bin/sh
 # Written by My Compute Cloud's agent. Git runs this as core.alternateRefsCommand, with the
 # job cache's object store as its argument, to learn which commits it may tell a server it
-# has. A commit kept from a shallow checkout is listed only to a fetch of depth 1.
+# has. A commit kept from a shallow checkout is listed only to a fetch of depth 1, and only
+# when the git in .mcc-git-bin runs it, which fetches again if that made it fail.
+# MCC_GIT_SEEDS is from that git: a file to write to when anything is listed, or "none".
 seeds="$1/mcc-seeds"
-[ -r "$seeds" ] || exit 0
+[ -r "$seeds" ] && [ "${MCC_GIT_SEEDS:-}" != none ] || exit 0
 args_of() {
   if [ -r "/proc/$1/cmdline" ]; then
     tr '\0' ' ' < "/proc/$1/cmdline"
   else
-    ps -o args= -p "$1" 2>/dev/null
+    ps -ww -o args= -p "$1" 2>/dev/null
   fi
 }
 parent_of() {
@@ -79,14 +97,30 @@ for _ in 1 2 3 4; do
     git|git-*)
       case "$args" in
         *" --unshallow "*|*" --deepen"*|*" --shallow-"*|*" --update-shallow "*) ;;
-        *" --depth=1 "*|*" --depth 1 "*) kinds="full depth1" ;;
+        *" --depth=1 "*|*" --depth 1 "*) [ -z "${MCC_GIT_SEEDS:-}" ] || kinds="full depth1" ;;
       esac
       break
       ;;
   esac
   pid=$(parent_of "$pid")
 done
-awk -v kinds=" $kinds " 'index(kinds, " " $1 " ") { print $2 }' "$seeds"
+# A server leaves out the history of what is listed, so a shallow commit is not listed to a
+# fetch that wants one of its parents.
+withheld=
+if [ "$kinds" != full ]; then
+  wanted=$(printf '%s' "$args" | grep -Eo '[0-9a-f]{40,64}' | tr '\n' ' ')
+  [ -z "$wanted" ] || withheld=$(awk '$1 == "depth1" { print $2 }' "$seeds" |
+    git --git-dir="$1" cat-file --batch='commit-is %(objectname)' 2>/dev/null |
+    awk -v wanted=" $wanted" '
+      $1 == "commit-is" { seed = $2; header = 1; next }
+      $0 == "" { header = 0 }
+      header && $1 == "parent" && index(wanted, " " $2 " ") { printf "%s ", seed }')
+fi
+list=$(awk -v kinds=" $kinds " -v withheld=" $withheld" '
+  index(kinds, " " $1 " ") && !($1 == "depth1" && index(withheld, " " $2 " ")) { print $2 }' "$seeds")
+[ -n "$list" ] || exit 0
+[ -z "${MCC_GIT_SEEDS:-}" ] || echo listed > "$MCC_GIT_SEEDS"
+printf '%s\n' "$list"
 SEEDS
   chmod 755 "$refs" || return 0
   MCC_GIT_STORE="$store"
@@ -105,6 +139,36 @@ SEEDS
     n=$((n + 1))
   fi
   export GIT_CONFIG_COUNT=$n
+  real=$(command -v git)
+  case "$real" in "$bin/git") return 0 ;; /*) ;; *) return 0 ;; esac
+  mkdir -p "$bin" && {
+    echo '#!/bin/sh'
+    printf "real='%s'\n" "$(printf '%s' "$real" | sed "s/'/'\\\\''/g")"
+    cat <<'GIT'
+# Written by My Compute Cloud's agent. Runs git. A fetch of depth 1 may be told of commits in
+# the job's cache that make the server leave out what it wants (see .mcc-alternate-refs); if
+# it fails after that, it is run again without them.
+case " $* " in
+  *" --stdin "*) exec "$real" "$@" ;;
+  *" --depth=1 "*|*" --depth 1 "*) ;;
+  *) exec "$real" "$@" ;;
+esac
+case " $* " in
+  *" fetch "*|*" clone "*|*" submodule "*" update "*) ;;
+  *) exec "$real" "$@" ;;
+esac
+listed=$(mktemp 2>/dev/null) || exec "$real" "$@"
+rc=0
+MCC_GIT_SEEDS="$listed" "$real" "$@" || rc=$?
+again=
+[ ! -s "$listed" ] || again=1
+rm -f "$listed"
+# Above 128, a signal ended it.
+if [ "$rc" = 0 ] || [ "$rc" -gt 128 ] || [ -z "$again" ]; then exit "$rc"; fi
+echo "The fetch failed with commits from the job's cache; fetching again without them." >&2
+MCC_GIT_SEEDS=none exec "$real" "$@"
+GIT
+  } > "$bin/git" && chmod 755 "$bin/git" && export PATH="$bin:$PATH"
 }
 mcc_git_keep() {
   [ -n "${MCC_GIT_STORE:-}" ] && [ -d "$1" ] || return 0

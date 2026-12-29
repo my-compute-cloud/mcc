@@ -710,7 +710,10 @@ cannot be mistaken for another's. Before the runner starts, the entry command:
   init`, `git clone`, so every `actions/checkout`) names the store in its own files, so
   what reads it without git's environment finds the borrowed objects too: libgit2 reads only
   that file, and Nix (a flake's `git+file` inputs, as `nix build` in a checkout reads them)
-  and cargo use libgit2.
+  and cargo use libgit2;
+- puts a `git` of its own first in `PATH` (`.mcc-git-bin/git`), which runs the real one with
+  the same arguments, and runs a fetch of depth 1 a second time if the listed commits made it
+  fail (below).
 
 When the runner has exited, the entry command looks for repositories in the runner's work
 folder, `_work` (not in `_actions`, `_temp` or `_tool`), and for each:
@@ -724,6 +727,17 @@ folder, `_work` (not in `_actions`, `_temp` or `_tool`), and for each:
   would leave the history out, succeed, and leave the repository broken. The script tells by
   the arguments of the git that runs it (`--depth=1`). A checkout with history
   (`fetch-depth: 0`) is offered to every fetch.
+
+A fetch of depth 1 can be misled too, when the commit it wants is itself in the history of
+one it offers: GitHub then leaves that commit out, and the fetch fails with "remote did not
+send all necessary objects". That is so for a push to the default branch after a pull request's
+job, whose test merge has the branch's tip as a parent, and for a job of an older commit run
+again. So a commit from a shallow checkout is not offered to a fetch that names one of its
+parents by hash. Where that cannot be told beforehand (a commit further back, or a branch or
+tag), the `git` in front fetches again offering nothing, downloads the whole tree, and says so
+in the job's log: "The fetch failed with commits from the job's cache; fetching again without
+them." A git that a job runs from elsewhere, such as a Nix shell's or by its full path, is
+offered only commits with their history, so it downloads more and does not fail.
 
 No credentials are involved: each job's own fetch downloads, with its own token. A partial
 clone (`filter:`) is not copied. Jobs on the host itself get the same, with the host's git.
@@ -921,7 +935,7 @@ A host only takes such work if its policy says so:
 | `allow_same_user` | false | Run work as the agent's own account instead. One of this and `user` must be set |
 | `dir` | `work/` in the agent's directory | Where each job gets its directory. Required with `user`, and that account must be able to write to it |
 | `admit` | `slots` | `slots` takes up to `max` at once, whatever they are. `compute` takes work while the machine has the CPU and memory it needs; see [below](#work-by-the-compute-it-needs) |
-| `max` | 1; with `compute`, no limit | Jobs on the host at once. Counted apart from `max_vms` |
+| `max` | 1; with `compute`, no limit | Jobs on the host at once, small [urgent runs](#urgent-runs) aside. Counted apart from `max_vms` |
 | `cpu_overcommit` | 1.5 | With `compute`: how much CPU work may be expected to use, as a multiple of the machine's CPUs |
 | `memory_reserve_mb` | 8 GB, or a tenth of the memory if that is more | With `compute`: memory kept free of such work |
 | `workspace` | `fresh` | `fresh` or `persistent`; see below |
@@ -994,6 +1008,25 @@ so nothing is too large to run at all. The host measures itself every ten second
 control plane its room when that changes; it checks again when work arrives, and work it then has no
 room for goes back to the queue. `max_vms` and VMs are as they are without this.
 
+### Urgent runs
+
+A task can be asked for as [urgent](operations.md#running-tasks), when someone waits for its answer.
+So that hours of other work do not hold it up, a host that is full still takes a few small ones,
+whether it goes by slots or by compute. One that needs at most 1 CPU and 2048 MB, and finds no
+ordinary room, is taken past `max` and the task's `max_concurrent`, past the CPU limit, and into
+`memory_reserve_mb`, when all of this is so:
+
+- Fewer than two small urgent runs are on the host, for every cloud together. Those that found
+  ordinary room count too.
+- The machine has the memory it needs, beside what the work already here is still expected to grow
+  by. This is looked at on a host that goes by slots too.
+- The system does not report memory pressure, and the host takes work at all: it is not draining,
+  and it is within its `active_hours`.
+
+These limits are fixed. A task that must never run twice at once has to see to that itself, with a
+lock, because `max_concurrent` does not hold for urgent runs. An urgent run then counts like any
+other, so ordinary work waits until there is room beside it.
+
 ## Tasks
 
 A task is a command you write in this host's policy and give a name. Someone with an API token
@@ -1022,8 +1055,8 @@ command. Where a task runs is the pool's to say, as for any other work
 | `params` | none | The parameters a request may set, each with a pattern its value must match from start to end. A request that sets any other parameter is refused. A request may leave one out |
 | `timeout_seconds` | 3600 | The longest a run may last. A request can ask for less, not more |
 | `save_seconds` | 0, no warning | How long before the limit a run is told to save its work and exit ([below](#saving-work-before-the-time-limit)). At most half of `timeout_seconds` |
-| `max_concurrent` | no limit of its own | Runs of this task at once. `host_tasks.max` still limits everything on the host together |
-| `needs` | 3 CPUs, 6144 MB | What a run uses when its request does not say, as `{ "cpu_cores": 2.5, "memory_mb": 4096 }`, on a host that takes [work by the compute it needs](#work-by-the-compute-it-needs) |
+| `max_concurrent` | no limit of its own | Runs of this task at once, small [urgent runs](#urgent-runs) aside. `host_tasks.max` still limits everything on the host together |
+| `needs` | 3 CPUs, 6144 MB | What a run uses when its request does not say, as `{ "cpu_cores": 2.5, "memory_mb": 4096 }`, on a host that takes [work by the compute it needs](#work-by-the-compute-it-needs), and for whether an [urgent run](#urgent-runs) is a small one |
 | `stdin` | `false` | Let a request give the task input, which it reads on its standard input. Without it a request with input is refused |
 | `prepare` | none | A program this host runs before each run, to hand the task what a caller must not choose ([hooks](#hooks-around-a-task)) |
 | `finish` | none | A program this host runs after each run that started |
@@ -1054,7 +1087,7 @@ anything about the hooks. A run ends in one of these ways:
 | It is [warned](#saving-work-before-the-time-limit) and the signal ends it | `failed`, code `timeout` |
 | It is cancelled, or the agent shuts down | `failed`, code `stopped` |
 | The task is not in the policy, or a parameter is not allowed | `failed`, code `refused_policy`; nothing runs |
-| No free slot, not the compute it needs, or `max_concurrent` reached | `failed`, code `refused_capacity`; nothing runs |
+| No free slot, not the compute it needs, or `max_concurrent` reached | `failed`, code `refused_capacity`; nothing runs, unless it is a small [urgent run](#urgent-runs) the host takes all the same |
 | The request has input and the task has no `stdin` | `failed`, code `refused_policy`; nothing runs |
 | It is asked for on the host itself and the host has no `host_tasks` | `failed`, code `refused_policy`; nothing runs |
 | `prepare` fails, prints something that is not `KEY=value`, or runs past its limit | `failed`; nothing runs |

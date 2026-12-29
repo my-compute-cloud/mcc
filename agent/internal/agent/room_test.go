@@ -251,3 +251,99 @@ func TestWithoutComputeSlotsAreCountedAsBefore(t *testing.T) {
 		t.Errorf("%v", f)
 	}
 }
+
+func urgent(m map[string]any, milli, memoryMB int) map[string]any {
+	needing(m, milli, memoryMB)["workload"].(map[string]any)["urgent"] = true
+	return m
+}
+
+func urgentFree(n int) func(map[string]any) bool {
+	return func(m map[string]any) bool {
+		got, _ := m["urgent_free"].(float64)
+		return m["type"] == "capacity" && int(got) == n
+	}
+}
+
+func TestAFullHostTakesTwoSmallUrgentRuns(t *testing.T) {
+	for _, admit := range []string{"slots", "compute"} {
+		t.Run(admit, func(t *testing.T) {
+			cp, _ := computeAgent(t, func(p *config.Policy) {
+				p.HostTasks.Admit, p.HostTasks.Max = admit, 1
+				b := p.Tasks["build"]
+				b.MaxConcurrent = 1
+				p.Tasks["build"] = b
+			})
+			<-cp.hellos
+			cp.next(urgentFree(2))
+			cp.send(taskStart("t1", "build", nil, 0))
+			cp.next(status("t1", "running"))
+			// Too large, and not urgent, on a host that is full.
+			for id, m := range map[string]map[string]any{
+				"t2": urgent(taskStart("t2", "build", nil, 0), 1001, 1024),
+				"t3": urgent(taskStart("t3", "build", nil, 0), 500, 2049),
+				"t4": needing(taskStart("t4", "build", nil, 0), 500, 1024),
+			} {
+				cp.send(m)
+				if f := cp.next(status(id, "failed")); f["code"] != "refused_capacity" {
+					t.Errorf("%s: %v", id, f)
+				}
+			}
+			cp.send(urgent(taskStart("u1", "build", nil, 0), 500, 1024))
+			cp.next(urgentFree(1))
+			cp.next(status("u1", "running"))
+			cp.send(urgent(taskStart("u2", "build", nil, 0), 1000, 2048))
+			cp.next(urgentFree(0))
+			cp.next(status("u2", "running"))
+			cp.send(urgent(taskStart("u3", "build", nil, 0), 500, 1024))
+			if f := cp.next(status("u3", "failed")); f["code"] != "refused_capacity" || !strings.Contains(f["reason"].(string), "the most allowed") {
+				t.Errorf("a third: %v", f)
+			}
+			// One that ends makes way for the next.
+			cp.send(map[string]any{"type": "stop", "assignment_id": "u1"})
+			cp.next(status("u1", "failed"))
+			cp.next(urgentFree(1))
+			cp.send(urgent(taskStart("u4", "build", nil, 0), 500, 1024))
+			cp.next(status("u4", "running"))
+		})
+	}
+}
+
+func TestUrgentRunsTakeTheReserveAndNotMemoryThereIsNot(t *testing.T) {
+	cp, set := computeAgent(t, nil)
+	<-cp.hellos
+	cp.next(urgentFree(2))
+	// Work of 28 GB on a machine with 28 GB available leaves none.
+	cp.send(needing(taskStart("t1", "build", nil, 0), 20000, 28*1024))
+	cp.next(status("t1", "running"))
+	cp.send(urgent(taskStart("u1", "build", nil, 0), 500, 1024))
+	if f := cp.next(status("u1", "failed")); f["code"] != "refused_capacity" {
+		t.Errorf("without memory: %v", f)
+	}
+	// 3 GB more: inside the 8 the owner keeps free, and enough for one of any small size.
+	set(func(m *machineNow) { m.available = 31 * gib })
+	cp.send(needing(taskStart("t2", "build", nil, 0), 100, 1024))
+	if f := cp.next(status("t2", "failed")); !strings.Contains(f["reason"].(string), "of memory") {
+		t.Errorf("an ordinary run took the reserve: %v", f)
+	}
+	cp.send(urgent(taskStart("u2", "build", nil, 0), 500, 2048))
+	cp.next(status("u2", "running"))
+	cp.send(urgent(taskStart("u3", "build", nil, 0), 500, 2048))
+	cp.next(status("u3", "failed"))
+	set(func(m *machineNow) { m.available, m.pressure = 60*gib, "warning" })
+	cp.send(urgent(taskStart("u4", "build", nil, 0), 500, 1024))
+	if f := cp.next(status("u4", "failed")); !strings.Contains(f["reason"].(string), "pressure") {
+		t.Errorf("under pressure: %v", f)
+	}
+}
+
+func TestUrgentRunsNeedAnOwnerWhoAllowsWorkOnTheHost(t *testing.T) {
+	cp, _ := computeAgent(t, func(p *config.Policy) { p.HostTasks = config.HostTasks{} })
+	<-cp.hellos
+	if m := cp.next(isType("capacity")); m["urgent_free"] != nil {
+		t.Errorf("capacity %v", m)
+	}
+	cp.send(urgent(taskStart("u1", "build", nil, 0), 500, 1024))
+	if f := cp.next(status("u1", "failed")); f["code"] != "refused_policy" {
+		t.Errorf("%v", f)
+	}
+}

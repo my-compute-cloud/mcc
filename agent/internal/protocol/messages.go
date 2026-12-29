@@ -157,7 +157,7 @@ type TaskCapacity struct {
 	MaxConcurrent int `json:"max_concurrent,omitempty"`
 	// True if the task reads input a caller gives it. Absent or false means a request with input is refused
 	Stdin bool `json:"stdin,omitempty"`
-	// What a run is taken to need when its request does not say, on a host that reports room. Absent otherwise
+	// What a run is taken to need when its request does not say, where the host goes by compute or its owner has said. Absent otherwise
 	Needs WorkNeeds `json:"needs,omitzero"`
 }
 
@@ -212,6 +212,8 @@ type Workload struct {
 	OutputSecretHash string `json:"output_secret_hash,omitempty"`
 	// task only, on the host itself: what its caller expects the run to use. Absent if the caller did not say
 	Needs WorkNeeds `json:"needs,omitzero"`
+	// task only, on the host itself: someone waits for its answer. A host may take a small one past its ordinary limits, as Capacity.urgent_free says. Absent if not
+	Urgent bool `json:"urgent,omitempty"`
 }
 
 // Hello: First message from the agent, answering challenge.
@@ -264,6 +266,8 @@ type Capacity struct {
 	Draining string `json:"draining,omitempty"`
 	// Present only on a host that takes work on the host itself by compute. host_slots_free is then how many runs of the usual size there is room for
 	Room HostRoom `json:"room,omitzero"`
+	// How many more small urgent runs this host takes on itself past its ordinary limits now: past its slots, a task's max_concurrent, its CPUs and the memory its owner keeps free, but not past the memory it has. Absent or 0 when it takes none, and from agents that do not know urgent runs
+	UrgentFree int `json:"urgent_free,omitempty"`
 	// host:port where this host gives a task's output to a caller that shows the task's secret. Absent unless its owner turned that on
 	OutputAddress string `json:"output_address,omitempty"`
 	// The public key of the host's output listener: base64 of its SubjectPublicKeyInfo. Present whenever the host keeps task output, whether or not it listens; a caller reading through the relay agrees an encryption key with it

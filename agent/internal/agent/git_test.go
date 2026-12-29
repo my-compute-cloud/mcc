@@ -67,10 +67,18 @@ func (w *gitWorld) commit(n int) {
 // there unless the fetch was shallow.
 func (w *gitWorld) job(fetches ...string) int {
 	w.t.Helper()
+	n, _ := w.jobOf("+refs/heads/main:refs/remotes/origin/main", fetches...)
+	return n
+}
+
+// jobOf is job for a checkout of something else than main: the refspec must fetch into
+// refs/remotes/origin/main. It also says what the job printed.
+func (w *gitWorld) jobOf(refspec string, fetches ...string) (int, string) {
+	w.t.Helper()
 	work := w.t.TempDir()
 	fetch := ""
 	for _, f := range fetches {
-		fetch += "git -c protocol.version=2 fetch -q --no-tags --prune " + f + " origin '+refs/heads/main:refs/remotes/origin/main'\n"
+		fetch += "git -c protocol.version=2 fetch -q --no-tags --prune " + f + " origin '" + refspec + "'\n"
 	}
 	out := w.sh(w.cache, `R="`+work+`/app/app"
 mkdir -p "$R" && cd "$R"
@@ -89,7 +97,103 @@ mcc_git_keep "`+work+`"`)
 	if err != nil {
 		w.t.Fatalf("job printed %q", out)
 	}
-	return n
+	return n, out
+}
+
+// pullRequest makes the test merge of a pull request against main, as refs/pull/<n>/merge,
+// and leaves main as it was. It returns main's commit, which is the merge's first parent.
+func (w *gitWorld) pullRequest(n int) string {
+	w.t.Helper()
+	return w.sh("", fmt.Sprintf(`cd "$ORIGIN" && git config uploadpack.allowAnySHA1InWant true
+git checkout -q -b pr%[1]d && echo %[1]d > pr%[1]d && git add . && git commit -qm pr%[1]d
+git checkout -q --detach main && git merge -q --no-ff -m merge pr%[1]d
+git update-ref refs/pull/%[1]d/merge HEAD && git checkout -q main && git rev-parse main`, n))
+}
+
+const (
+	intoMain    = ":refs/remotes/origin/main"
+	fetchedOver = "fetching again without them"
+)
+
+func TestAPushRunAfterItsPullRequestChecksOutTheMergesParent(t *testing.T) {
+	t.Parallel()
+	w := newGitWorld(t)
+	w.job("--depth=1")
+	w.commit(2)
+	tip := w.pullRequest(1)
+	w.jobOf("+refs/pull/1/merge"+intoMain, "--depth=1")
+	// The merge is withheld, for its parent is what is fetched; the commit kept first still
+	// saves the download, and nothing had to be fetched twice.
+	n, out := w.jobOf("+"+tip+intoMain, "--depth=1")
+	if n > 6 {
+		t.Errorf("downloaded %d objects", n)
+	}
+	if strings.Contains(out, fetchedOver) {
+		t.Errorf("fetched twice:\n%s", out)
+	}
+}
+
+func TestAShallowCheckoutOfWhatIsBehindAKeptCommitFetchesAgain(t *testing.T) {
+	t.Parallel()
+	for name, refspec := range map[string]string{
+		"an older commit, by hash": "",
+		"a branch":                 "+refs/heads/main" + intoMain,
+		"a tag":                    "+refs/tags/v1" + intoMain,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			w := newGitWorld(t)
+			w.commit(2)
+			old := w.sh("", `cd "$ORIGIN" && git tag -am v1 v1 && git rev-parse HEAD`)
+			if refspec == "" {
+				w.commit(3)
+				refspec = "+" + old + intoMain
+			}
+			w.pullRequest(1)
+			w.jobOf("+refs/pull/1/merge"+intoMain, "--depth=1")
+			// jobOf fails unless the checkout is whole.
+			if _, out := w.jobOf(refspec, "--depth=1"); !strings.Contains(out, fetchedOver) {
+				t.Errorf("the kept commit was not listed, so this tests nothing:\n%s", out)
+			}
+		})
+	}
+}
+
+func TestAShallowCloneOfWhatIsBehindAKeptCommitClonesAgain(t *testing.T) {
+	t.Parallel()
+	w := newGitWorld(t)
+	w.pullRequest(1)
+	w.jobOf("+refs/pull/1/merge"+intoMain, "--depth=1")
+	out := w.sh(w.cache, `git clone -q --depth 1 "file://$ORIGIN" "$HOME/c" && git -C "$HOME/c" fsck --no-progress`)
+	if !strings.Contains(out, fetchedOver) {
+		t.Errorf("the kept commit was not listed, so this tests nothing:\n%s", out)
+	}
+}
+
+// A job may run a git that is not the one put in front, such as a Nix shell's.
+func TestAnotherGitIsNotToldOfShallowCommits(t *testing.T) {
+	t.Parallel()
+	w := newGitWorld(t)
+	w.pullRequest(1)
+	w.jobOf("+refs/pull/1/merge"+intoMain, "--depth=1")
+	w.sh(w.cache, `PATH=${PATH#*:}
+case "$(command -v git)" in "$HOME"*) echo "still the git in front"; exit 1 ;; esac
+git init -q "$HOME/r" && cd "$HOME/r"
+git fetch -q --depth=1 "file://$ORIGIN" main && git fsck --no-progress`)
+}
+
+func TestTheGitInFrontPassesOnArgumentsInputAndFailure(t *testing.T) {
+	t.Parallel()
+	w := newGitWorld(t)
+	w.job("--depth=1")
+	got := w.sh(w.cache, `git config --file "$HOME/f" a.b "it's  two" && git config --file "$HOME/f" a.b
+echo hello | git hash-object --stdin
+git init -q "$HOME/r" && cd "$HOME/r"
+rc=0; git rev-parse -q --verify nothing || rc=$?; echo "$rc"
+rc=0; git fetch -q --depth=1 "file://$HOME/none" main 2>/dev/null || rc=$?; echo "$rc"`)
+	if want := "it's  two\nce013625030ba8dba906f756967f9e9ca394464a\n1\n128"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
 }
 
 func TestASecondShallowCheckoutDownloadsOnlyWhatIsNew(t *testing.T) {

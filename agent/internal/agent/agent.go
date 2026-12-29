@@ -159,6 +159,8 @@ type assignment struct {
 	tl *timeline
 	// needs is what work on the host itself is expected to use (room.go).
 	needs config.Needs
+	// urgent is true for a small urgent run on the host itself (room.go).
+	urgent bool
 	// meter measures what its work uses, once it has a machine and its executor can say.
 	meter *workMeter
 	// machine is what its work was given, once it has a machine and its executor can say.
@@ -233,9 +235,11 @@ type cloud struct {
 	// capacityTaken, if set, is called with each capacity read and not yet sent. Tests set it,
 	// holding capacity.
 	capacityTaken func()
-	// roomTold is the room this cloud was last told of, and when.
+	// roomTold is the room this cloud was last told of, and when, and urgentTold how many
+	// urgent runs the host takes past it.
 	roomTold   room
 	roomToldAt time.Time
+	urgentTold int
 	// tailnet is held while the machine's tailscale is asked or changed, and guards
 	// tailnetTold: what this cloud was last told of it.
 	tailnet     sync.Mutex
@@ -848,7 +852,7 @@ func (c *cloud) declaredTasks() []protocol.TaskCapacity {
 	var out []protocol.TaskCapacity
 	for name, t := range c.policy().Tasks {
 		tc := protocol.TaskCapacity{Name: name, TimeoutSeconds: int(t.Timeout() / time.Second), MaxConcurrent: t.MaxConcurrent, Stdin: t.Stdin}
-		if c.byCompute() {
+		if c.byCompute() || t.Needs != nil {
 			n := t.Needed()
 			tc.Needs = protocol.WorkNeeds{CpuMilli: max(1, int(n.CPUCores*1000)), MemoryMb: n.MemoryMB}
 		}
@@ -904,23 +908,27 @@ func (c *cloud) sendCapacity() {
 	}
 	hostTotal, hostFree := c.hostSlots(), c.freeHostSlots()
 	var hostRoom protocol.HostRoom
-	if c.byCompute() {
+	urgentFree := 0
+	if hostTotal > 0 {
 		r := c.a.room()
-		// Without a runner or a task there is nothing to have room for, and none is told.
-		if hostFree > 0 || c.hostRoom() == 0 {
-			hostRoom = c.roomReport(r)
-		}
-		hostFree = min(hostFree, r.fits())
-		hostTotal = max(1, c.count(onHost)+hostFree)
+		urgentFree = c.urgentFree(r)
 		c.mu.Lock()
-		c.roomTold, c.roomToldAt = r, time.Now()
+		c.roomTold, c.roomToldAt, c.urgentTold = r, time.Now(), urgentFree
 		c.mu.Unlock()
+		if c.byCompute() {
+			// Without a runner or a task there is nothing to have room for, and none is told.
+			if hostFree > 0 || c.hostRoom() == 0 {
+				hostRoom = c.roomReport(r)
+			}
+			hostFree = min(hostFree, r.fits())
+			hostTotal = max(1, c.count(onHost)+hostFree)
+		}
 	}
 	outputKey, outputKEMKey := c.outputKeys()
 	m := &protocol.Capacity{
 		Type: protocol.TypeCapacity, SlotsTotal: total, SlotsFree: free, ImagesReady: ready, Accepting: c.accepting(), Guests: guests,
 		ImagesWarm:     c.warmImages(c.connCtxOr()),
-		HostSlotsTotal: hostTotal, HostSlotsFree: hostFree, Room: hostRoom, Tasks: c.declaredTasks(),
+		HostSlotsTotal: hostTotal, HostSlotsFree: hostFree, Room: hostRoom, UrgentFree: urgentFree, Tasks: c.declaredTasks(),
 		OutputAddress: c.o.OutputAddress, OutputPin: c.o.OutputPin, OutputKey: outputKey, OutputKemKey: outputKEMKey,
 		Scripts:  c.policy().WorkloadAllowed("script"),
 		Draining: c.Draining(),

@@ -131,7 +131,7 @@
         "timeout_seconds": { "type": "integer", "description": "The longest the owner lets it run" },
         "max_concurrent": { "type": "integer", "description": "Most runs of it at once; 0 means only the host's slots limit them" },
         "stdin": { "type": "boolean", "description": "True if the task reads input a caller gives it. Absent or false means a request with input is refused" },
-        "needs": { "$ref": "#/$defs/WorkNeeds", "description": "What a run is taken to need when its request does not say, on a host that reports room. Absent otherwise" }
+        "needs": { "$ref": "#/$defs/WorkNeeds", "description": "What a run is taken to need when its request does not say, where the host goes by compute or its owner has said. Absent otherwise" }
       },
       "required": ["name", "timeout_seconds"]
     },
@@ -172,7 +172,8 @@
         "task_id": { "type": "string", "description": "task and script: the task's id in the control plane's API, which its output is asked for by on the host" },
         "store_output": { "type": "boolean", "description": "task and script: the tenant's plan keeps output, so the host may upload this run's when it ends, if its owner allows uploads" },
         "output_secret_hash": { "type": "string", "description": "task and script: SHA-256, in hex, of a secret the task's caller chose. The host gives the task's output to whoever shows that secret. The control plane never has the secret itself" },
-        "needs": { "$ref": "#/$defs/WorkNeeds", "description": "task only, on the host itself: what its caller expects the run to use. Absent if the caller did not say" }
+        "needs": { "$ref": "#/$defs/WorkNeeds", "description": "task only, on the host itself: what its caller expects the run to use. Absent if the caller did not say" },
+        "urgent": { "type": "boolean", "description": "task only, on the host itself: someone waits for its answer. A host may take a small one past its ordinary limits, as Capacity.urgent_free says. Absent if not" }
       },
       "required": ["kind"]
     },
@@ -221,6 +222,7 @@
         "scripts": { "type": "boolean", "description": "True if this host's owner lets free-form scripts run in its VMs. Absent or false otherwise" },
         "draining": { "type": "string", "description": "Why this host takes no new work although it could: \"upgrade\" while a newer agent waits for it to be idle, \"owner\" when its owner asked, \"disk\" while a volume it keeps VMs or caches on is nearly full. Absent or empty otherwise" },
         "room": { "$ref": "#/$defs/HostRoom", "description": "Present only on a host that takes work on the host itself by compute. host_slots_free is then how many runs of the usual size there is room for" },
+        "urgent_free": { "type": "integer", "description": "How many more small urgent runs this host takes on itself past its ordinary limits now: past its slots, a task's max_concurrent, its CPUs and the memory its owner keeps free, but not past the memory it has. Absent or 0 when it takes none, and from agents that do not know urgent runs" },
         "output_address": { "type": "string", "description": "host:port where this host gives a task's output to a caller that shows the task's secret. Absent unless its owner turned that on" },
         "output_key": { "type": "string", "description": "The public key of the host's output listener: base64 of its SubjectPublicKeyInfo. Present whenever the host keeps task output, whether or not it listens; a caller reading through the relay agrees an encryption key with it" },
         "output_kem_key": { "type": "string", "description": "The host's ML-KEM-768 encapsulation key, base64, made from its output key. Present with output_key; a caller reading through the relay encapsulates a second secret to it, so that the stream is sealed under a post-quantum key exchange as well as P-256" },

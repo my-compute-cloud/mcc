@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -124,7 +125,7 @@ func TestNothingIsWrittenIntoACacheThroughALink(t *testing.T) {
 	}
 	src := filepath.Join(root, "copy")
 	write(t, filepath.Join(src, "npm", "planted"), "x", time.Now())
-	if _, err := merge(src, unit); err != nil {
+	if _, err := merge(src, unit, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(outside, "planted")); err == nil {
@@ -158,5 +159,82 @@ func TestALentCacheKeepsWhenTheJobLastReadAFile(t *testing.T) {
 	}
 	if !st.ModTime().Equal(old) || !accessed(st).Equal(read) {
 		t.Errorf("written %v (want %v), read %v (want %v)", st.ModTime(), old, accessed(st), read)
+	}
+}
+
+// seedList is a store's list of commits, as mcc_git_keep writes it.
+func seedList(commits ...string) string {
+	var b strings.Builder
+	for _, c := range commits {
+		b.WriteString("depth1 " + c + " https://github.com/acme/one\n")
+	}
+	return b.String()
+}
+
+func TestJobsThatOverlapKeepEachOthersCommits(t *testing.T) {
+	root := t.TempDir()
+	m := New(root, "", 0, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	unit := filepath.Join(root, "data", "github.com+acme+one")
+	old := time.Now().Add(-time.Hour).Truncate(time.Second)
+	write(t, filepath.Join(unit, seedsFile), seedList("a", "b", "c", "d", "e", "f"), old)
+	lend := func(slot string) (string, func()) {
+		into := filepath.Join(root, "slots", slot, "cache")
+		if err := os.MkdirAll(filepath.Dir(into), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		giveBack, err := m.Lend("https://github.com/acme/one", into)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return into, giveBack
+	}
+	one, oneBack := lend("one")
+	two, twoBack := lend("two")
+	three, threeBack := lend("three")
+	idle, idleBack := lend("idle")
+	now := time.Now()
+	write(t, filepath.Join(one, seedsFile), seedList("x", "a", "b", "c", "d", "e"), now.Add(time.Second))
+	// Ended with an older time than the other's: its commit counts all the same.
+	write(t, filepath.Join(two, seedsFile), seedList("y", "a", "b", "c", "d", "e"), now)
+	// Checked out a commit the list had already: it is the newest again.
+	write(t, filepath.Join(three, seedsFile), seedList("c", "a", "b", "d", "e", "f"), now)
+	_ = idle
+
+	oneBack()
+	twoBack()
+	threeBack()
+	idleBack()
+	if got, want := read(t, filepath.Join(unit, seedsFile)), seedList("c", "y", "x", "a", "b", "d"); got != want {
+		t.Errorf("the list is\n%swant\n%s", got, want)
+	}
+}
+
+func TestAStoreListsNoCommitWhoseObjectsWereNotKept(t *testing.T) {
+	root := t.TempDir()
+	unit, src := filepath.Join(root, "unit"), filepath.Join(root, "copy")
+	pack := filepath.Join("git", "objects.git", "objects", "pack")
+	if err := os.MkdirAll(filepath.Join(unit, pack), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(src, pack, "pack-1.pack"), "objects", time.Now())
+	write(t, filepath.Join(src, seedsFile), seedList("x"), time.Now())
+	// The pack cannot be moved into the cache.
+	if err := os.Chmod(filepath.Join(unit, pack), 0o555); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := merge(src, unit, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(unit, seedsFile)); err == nil {
+		t.Error("the cache lists a commit it lacks")
+	}
+	if err := os.Chmod(filepath.Join(unit, pack), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := merge(src, unit, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(t, filepath.Join(unit, seedsFile)); got != seedList("x") {
+		t.Errorf("the list is %q", got)
 	}
 }

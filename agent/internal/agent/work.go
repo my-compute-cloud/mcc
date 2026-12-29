@@ -368,6 +368,9 @@ func (c *cloud) policyCheck(m protocol.Start) (reason, code string) {
 		if reason, code := c.taskPolicyCheck(m.Workload); reason != "" {
 			return reason, code
 		}
+		if why := c.taskFull(m.Workload.Task); why != "" {
+			return why, codeRefusedCapacity
+		}
 	default:
 		return fmt.Sprintf("unsupported workload %q", m.Workload.Kind), codeRefusedPolicy
 	}
@@ -401,7 +404,8 @@ func (c *cloud) hostPolicyCheck(m protocol.Start) (reason, code string) {
 		if reason, code := c.taskPolicyCheck(m.Workload); reason != "" {
 			return reason, code
 		}
-		if why := c.noHostRoom(m.Workload); why != "" {
+		why := cmp.Or(c.taskFull(m.Workload.Task), c.noHostRoom(m.Workload))
+		if why != "" && !c.takesUrgent(m.Workload) {
 			return why, codeRefusedCapacity
 		}
 		return "", ""
@@ -446,7 +450,7 @@ func (c *cloud) hostPolicyCheck(m protocol.Start) (reason, code string) {
 // taskPolicyCheck is what a task must pass wherever its pool runs it. The control plane sends a
 // name, parameters and perhaps input; whether there is such a task, what its parameters may be
 // and whether it reads input is the owner's policy alone. Room for it is the caller's to
-// check: a VM slot or a host slot.
+// check: taskFull, and a VM slot or a host slot.
 func (c *cloud) taskPolicyCheck(w protocol.Workload) (reason, code string) {
 	spec, ok := c.policy().Tasks[w.Task]
 	if !ok {
@@ -467,10 +471,16 @@ func (c *cloud) taskPolicyCheck(w protocol.Workload) (reason, code string) {
 			return fmt.Sprintf("task %s: its input is not base64", w.Task), codeRefusedPolicy
 		}
 	}
-	if spec.MaxConcurrent > 0 && c.activeTask(w.Task) >= spec.MaxConcurrent {
-		return fmt.Sprintf("task %s already has %d runs, the most allowed", w.Task, spec.MaxConcurrent), codeRefusedCapacity
-	}
 	return "", ""
+}
+
+// taskFull says why there may be no more runs of a task beside those there are, or "".
+func (c *cloud) taskFull(name string) string {
+	most := c.policy().Tasks[name].MaxConcurrent
+	if most > 0 && c.activeTask(name) >= most {
+		return fmt.Sprintf("task %s already has %d runs, the most allowed", name, most)
+	}
+	return ""
 }
 
 // taskParams turns the parameters of a request into a map, refusing one named twice.
@@ -794,7 +804,7 @@ func (c *cloud) handleStart(ctx context.Context, m protocol.Start) {
 	if reason, code := c.policyCheck(m); reason != "" {
 		c.a.admit.Unlock()
 		c.log.Warn("refusing start", "assignment", m.AssignmentID, "reason", reason)
-		if code == codeRefusedCapacity && c.byCompute() {
+		if code == codeRefusedCapacity && (c.byCompute() || m.Workload.Urgent) {
 			// The control plane sent it by an older reading, and is about to place it again.
 			c.sendCapacity()
 		}
@@ -807,6 +817,7 @@ func (c *cloud) handleStart(ctx context.Context, m protocol.Start) {
 	if m.Isolation == protocol.IsolationHost {
 		as.host = true
 		as.needs = c.needed(m.Workload)
+		as.urgent = c.smallUrgent(m.Workload)
 	} else {
 		as.platform = guestPlatform(m.Image)
 		as.script = m.Workload.Kind == workloadScript
@@ -819,9 +830,9 @@ func (c *cloud) handleStart(ctx context.Context, m protocol.Start) {
 	c.mu.Unlock()
 	c.a.admit.Unlock()
 	// What this cloud took, the others no longer have. Where room goes by compute, this cloud is
-	// told what is left too: it cannot count that for itself.
+	// told what is left too, and so it is after an urgent run: it cannot count that for itself.
 	for _, other := range c.a.clouds {
-		if other != c || c.byCompute() {
+		if other != c || c.byCompute() || as.urgent {
 			other.sendCapacity()
 		}
 	}
