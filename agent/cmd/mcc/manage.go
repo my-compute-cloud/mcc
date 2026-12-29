@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -289,7 +290,11 @@ type poolView struct {
 	// SpillAfter is how long work waits for the pool's highest priority hosts before it may go
 	// lower, in seconds; nil for as long as it is queued.
 	SpillAfter *int `json:"spill_after_seconds"`
-	Image      *struct {
+	// JobNeeds is what each GitHub job in a pool that runs its work on the host is expected to
+	// use; nil for the default. PrivateOnly is whether only private repositories' jobs run there.
+	JobNeeds    *jobNeeds `json:"job_needs"`
+	PrivateOnly bool      `json:"private_repos_only"`
+	Image       *struct {
 		Name   string `json:"name"`
 		Source string `json:"source"`
 		// WarmVMs is how many VMs of the image the hosts of its pools keep booted and waiting,
@@ -300,6 +305,29 @@ type poolView struct {
 	Hosts   []poolHostView `json:"hosts"`
 	Queued  int            `json:"queued"`
 	Running int            `json:"running"`
+}
+
+type jobNeeds struct {
+	CPUCores float64 `json:"cpu_cores"`
+	MemoryMB int     `json:"memory_mb"`
+}
+
+func (n jobNeeds) String() string {
+	return fmt.Sprintf("%g CPUs and %d MB of memory", n.CPUCores, n.MemoryMB)
+}
+
+// parseJobNeeds reads the CPUs and the memory in MB a job is expected to use. Whether they are
+// in range is the control plane's to say.
+func parseJobNeeds(cpus, memory string) (*jobNeeds, error) {
+	c, err := strconv.ParseFloat(cpus, 64)
+	if err != nil || math.IsNaN(c) || math.IsInf(c, 0) {
+		return nil, fmt.Errorf("say how many CPUs a job uses on average, such as 0.5, not %q", cpus)
+	}
+	m, err := strconv.Atoi(memory)
+	if err != nil {
+		return nil, fmt.Errorf("say how much memory a job uses at its peak as a whole number of MB, not %q", memory)
+	}
+	return &jobNeeds{CPUCores: c, MemoryMB: m}, nil
 }
 
 func (p poolView) runs() string {
@@ -317,7 +345,7 @@ func (p poolView) runs() string {
 }
 
 func pool(args []string) error {
-	const usage = "mcc pool list | show POOL | create NAME --label LABEL (--image IMAGE | --isolation host) | rename POOL NAME | set-image POOL IMAGE | add-host POOL HOST | remove-host POOL HOST | set-priority POOL HOST N | set-spill POOL (SECONDS | never) | clear-flag POOL | rm POOL"
+	const usage = "mcc pool list | show POOL | create NAME --label LABEL (--image IMAGE | --isolation host) | rename POOL NAME | set-image POOL IMAGE | add-host POOL HOST | remove-host POOL HOST | set-priority POOL HOST N | set-spill POOL (SECONDS | never) | set-job-needs POOL (CPUS MEMORY_MB | default) | set-private-only POOL (yes | no) | clear-flag POOL | rm POOL"
 	if len(args) == 0 {
 		return errors.New("usage: " + usage)
 	}
@@ -325,6 +353,9 @@ func pool(args []string) error {
 	label := fs.String("label", "", "what workflows say in runs-on to use this pool")
 	img := fs.String("image", "", "the image its VMs boot from")
 	isolation := fs.String("isolation", "vm", "vm, or host to run its work on the host itself with no VM")
+	jobCPUs := fs.String("job-cpus", "", "with --isolation host: the CPUs each GitHub job is expected to use on average")
+	jobMemory := fs.String("job-memory", "", "with --isolation host: the memory in MB each is expected to use at its peak")
+	privateOnly := fs.Bool("private-only", false, "with --isolation host: run only jobs of private repositories")
 	k, cancel, err := start(fs, args[1:])
 	if err != nil {
 		return err
@@ -356,15 +387,29 @@ func pool(args []string) error {
 			return err
 		}
 		printPools([]poolView{p})
+		printHostJobs(p)
 		printPoolHosts(p)
 		return nil
 	case "create":
 		if len(k.args) != 1 || *label == "" || (*isolation != "host" && *img == "") {
-			return errors.New("usage: mcc pool create NAME --label LABEL (--image IMAGE | --isolation host)")
+			return errors.New("usage: mcc pool create NAME --label LABEL (--image IMAGE | --isolation host [--job-cpus CPUS --job-memory MB] [--private-only])")
+		}
+		if (*jobCPUs == "") != (*jobMemory == "") {
+			return errors.New("give --job-cpus and --job-memory together")
 		}
 		body := map[string]any{"name": k.args[0], "label": *label, "isolation": *isolation}
 		if *isolation != "host" {
 			body["image_id"] = *img
+		}
+		if *jobCPUs != "" {
+			needs, err := parseJobNeeds(*jobCPUs, *jobMemory)
+			if err != nil {
+				return err
+			}
+			body["job_needs"] = needs
+		}
+		if *privateOnly {
+			body["private_repos_only"] = true
 		}
 		if err := k.send(http.MethodPost, "/api/v1/pools", body, nil); err != nil {
 			return err
@@ -432,6 +477,40 @@ func pool(args []string) error {
 			return done("Work in %s waits for its highest priority hosts for as long as it is queued.", k.args[0])
 		}
 		return done("Work in %s waits up to %ds for its highest priority hosts, then may go to the next priority down.", k.args[0], *spill)
+	case "set-job-needs":
+		const usage = "mcc pool set-job-needs POOL (CPUS MEMORY_MB | default)"
+		var needs *jobNeeds
+		if len(k.args) != 2 || k.args[1] != "default" {
+			if err := k.need(3, usage); err != nil {
+				return err
+			}
+			if needs, err = parseJobNeeds(k.args[1], k.args[2]); err != nil {
+				return err
+			}
+		}
+		if err := k.send(http.MethodPatch, "/api/v1/pools/"+seg(k.args[0]), map[string]*jobNeeds{"job_needs": needs}, nil); err != nil {
+			return err
+		}
+		if needs == nil {
+			return done("GitHub jobs in %s are taken to need the default again.", k.args[0])
+		}
+		return done("Each GitHub job in %s is expected to use %s.", k.args[0], needs)
+	case "set-private-only":
+		const usage = "mcc pool set-private-only POOL (yes | no)"
+		if err := k.need(2, usage); err != nil {
+			return err
+		}
+		if k.args[1] != "yes" && k.args[1] != "no" {
+			return errors.New("usage: " + usage)
+		}
+		only := k.args[1] == "yes"
+		if err := k.send(http.MethodPatch, "/api/v1/pools/"+seg(k.args[0]), map[string]bool{"private_repos_only": only}, nil); err != nil {
+			return err
+		}
+		if only {
+			return done("%s runs jobs of private repositories only.", k.args[0])
+		}
+		return done("%s runs jobs of public repositories too.", k.args[0])
 	case "clear-flag":
 		if err := k.need(1, "mcc pool clear-flag POOL"); err != nil {
 			return err
@@ -474,6 +553,18 @@ func printPools(pools []poolView) {
 			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%d of %d ready\t%d\t%d\t%s\n", p.Name, p.Label, or(strings.Join(p.Also, ", "), "-"), p.runs(), ready, len(p.Hosts), p.Queued, p.Running, state)
 		}
 	})
+}
+
+// printHostJobs says what a pool that runs its work on the host says of its GitHub jobs.
+func printHostJobs(p poolView) {
+	if p.Isolation != "host" {
+		return
+	}
+	fmt.Println()
+	if p.JobNeeds != nil {
+		fmt.Printf("Each GitHub job is expected to use %s.\n", p.JobNeeds)
+	}
+	fmt.Println(yes(p.PrivateOnly, "It runs jobs of private repositories only.", "It runs jobs of public repositories too."))
 }
 
 // printPoolHosts lists a pool's hosts, the one it prefers first.

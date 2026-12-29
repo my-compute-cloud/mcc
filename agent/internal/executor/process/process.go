@@ -248,15 +248,9 @@ func (p *Process) Exec(ctx context.Context, h executor.Handle, c executor.Comman
 	}
 	cmd.Stdout, cmd.Stderr = out, out
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if err := cmd.Start(); err != nil {
+	if err := p.begin(h, j, cmd); err != nil {
 		return -1, err
 	}
-	p.sampling.Lock()
-	p.mu.Lock()
-	j.cmd, j.tree, j.began = cmd, procstat.NewTree(cmd.Process.Pid), time.Now()
-	p.mu.Unlock()
-	p.sampled = time.Time{} // it is not in the last look
-	p.sampling.Unlock()
 	_ = p.writeState(state{AssignmentID: h.AssignmentID, Dir: j.dir, PID: cmd.Process.Pid, Started: startedAt(cmd.Process.Pid)})
 
 	done := make(chan error, 1)
@@ -272,6 +266,25 @@ func (p *Process) Exec(ctx context.Context, h executor.Handle, c executor.Comman
 		p.killGroup(cmd.Process.Pid, done)
 		return -1, ctx.Err()
 	}
+}
+
+// begin starts the work's first process and records it in one step, so that work that runs is
+// never taken for work that has not begun: Warn would not tell it, and Stop would leave it.
+func (p *Process) begin(h executor.Handle, j *job, cmd *exec.Cmd) error {
+	p.sampling.Lock()
+	defer p.sampling.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.jobs[h.AssignmentID] != j {
+		return fmt.Errorf("%s was stopped before its work began", h.AssignmentID)
+	}
+	began := time.Now()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	j.cmd, j.tree, j.began = cmd, procstat.NewTree(cmd.Process.Pid), began
+	p.sampled = time.Time{} // it is not in the last look
+	return nil
 }
 
 func exitCode(err error) (int, error) {
@@ -344,6 +357,10 @@ func (p *Process) Stop(ctx context.Context, h executor.Handle) error {
 	}
 	p.mu.Lock()
 	j := p.jobs[h.AssignmentID]
+	var cmd *exec.Cmd
+	if j != nil {
+		cmd = j.cmd
+	}
 	delete(p.jobs, h.AssignmentID)
 	others := len(p.jobs)
 	p.mu.Unlock()
@@ -352,8 +369,8 @@ func (p *Process) Stop(ctx context.Context, h executor.Handle) error {
 	dir := st.Dir
 	if j != nil {
 		dir = j.dir
-		if j.cmd != nil && j.cmd.Process != nil {
-			p.signal(j.cmd.Process.Pid, syscall.SIGKILL)
+		if cmd != nil {
+			p.signal(cmd.Process.Pid, syscall.SIGKILL)
 		}
 	} else if st.PID > 0 && st.Started != "" && startedAt(st.PID) == st.Started {
 		// Left by an agent that crashed: the process is still the one that was written down.

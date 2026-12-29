@@ -146,7 +146,12 @@ type poolJSON struct {
 	Label             string `json:"label"`
 	Isolation         string `json:"isolation"`
 	SpillAfterSeconds *int64 `json:"spill_after_seconds"`
-	Image             *struct {
+	JobNeeds          *struct {
+		CPUCores float64 `json:"cpu_cores"`
+		MemoryMB int64   `json:"memory_mb"`
+	} `json:"job_needs"`
+	PrivateReposOnly bool `json:"private_repos_only"`
+	Image            *struct {
 		ID string `json:"id"`
 	} `json:"image"`
 	Hosts []struct {

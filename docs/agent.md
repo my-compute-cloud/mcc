@@ -974,6 +974,11 @@ change there, a git hook for one, for the next job of the same repository. Use i
 job that shares a workspace is equally trusted, which for a repository that builds pull
 requests from forks it is not.
 
+A pool can say how much each of its jobs uses, and that it takes private repositories' jobs
+only: [operations.md](operations.md#github-jobs-in-a-host-pool). The second is the control
+plane's rule, not this host's: `allowed_github_urls` is what the host itself goes by, so list
+only repositories you trust.
+
 There is no network isolation for such work, so a host with `require_network_isolation`
 refuses it. `cpus`, `memory_mb` and `disk_gb` do not apply.
 

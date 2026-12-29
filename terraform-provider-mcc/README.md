@@ -71,7 +71,7 @@ both ([roles](https://mycompute.cloud/docs/clouds.html#roles)).
 | | |
 |---|---|
 | `mcc_image` | `name`, `source`, `platform` (`darwin` or `linux`; changing it makes a new image), `host_sources` (by host system), `warm_vms` (0 or more) |
-| `mcc_pool` | `name`, `label` (changing it makes a new pool), `isolation` (`vm` or `host`; likewise), `image_id`, `spill_after_seconds` |
+| `mcc_pool` | `name`, `label` (changing it makes a new pool), `isolation` (`vm` or `host`; likewise), `image_id`, `spill_after_seconds`; for a `host` pool, `job_cpu_cores` with `job_memory_mb`, and `private_repos_only` |
 | `mcc_pool_host` | `pool_id`, `host_id`, `priority` (higher is preferred) |
 | `data "mcc_host"` | by `name`: `id`, `platform_os`, `platform_arch`, `connected`, `pools` |
 | `data "mcc_image"` | by `name`: `id`, `source`, `platform`, `host_sources`, `warm_vms` |

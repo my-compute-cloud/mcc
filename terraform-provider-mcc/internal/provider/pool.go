@@ -4,12 +4,14 @@ import (
 	"context"
 	"net/http"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/float64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
@@ -27,12 +29,23 @@ type poolResource struct{ c *client }
 func newPoolResource() resource.Resource { return &poolResource{} }
 
 type poolModel struct {
-	ID                types.String `tfsdk:"id"`
-	Name              types.String `tfsdk:"name"`
-	Label             types.String `tfsdk:"label"`
-	Isolation         types.String `tfsdk:"isolation"`
-	ImageID           types.String `tfsdk:"image_id"`
-	SpillAfterSeconds types.Int64  `tfsdk:"spill_after_seconds"`
+	ID                types.String  `tfsdk:"id"`
+	Name              types.String  `tfsdk:"name"`
+	Label             types.String  `tfsdk:"label"`
+	Isolation         types.String  `tfsdk:"isolation"`
+	ImageID           types.String  `tfsdk:"image_id"`
+	SpillAfterSeconds types.Int64   `tfsdk:"spill_after_seconds"`
+	JobCPUCores       types.Float64 `tfsdk:"job_cpu_cores"`
+	JobMemoryMB       types.Int64   `tfsdk:"job_memory_mb"`
+	PrivateReposOnly  types.Bool    `tfsdk:"private_repos_only"`
+}
+
+// jobNeeds is the API's job_needs: what each GitHub job is expected to use, or nil for the default.
+func (m *poolModel) jobNeeds() any {
+	if m.JobCPUCores.IsNull() || m.JobMemoryMB.IsNull() {
+		return nil
+	}
+	return map[string]any{"cpu_cores": m.JobCPUCores.ValueFloat64(), "memory_mb": m.JobMemoryMB.ValueInt64()}
 }
 
 func (r *poolResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -75,6 +88,23 @@ func (r *poolResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 					"one. Unset to wait for as long as it is queued.",
 				Validators: []validator.Int64{int64validator.Between(0, maxSpillSeconds)},
 			},
+			"job_cpu_cores": schema.Float64Attribute{
+				Optional: true,
+				MarkdownDescription: "For a `host` pool: the CPUs each GitHub job is expected to use on average, such as `0.5`. " +
+					"Set it with `job_memory_mb`. Unset for the default.",
+				Validators: []validator.Float64{float64validator.AlsoRequires(path.MatchRoot("job_memory_mb"))},
+			},
+			"job_memory_mb": schema.Int64Attribute{
+				Optional:            true,
+				MarkdownDescription: "For a `host` pool: the memory in MB each GitHub job is expected to use at its peak.",
+				Validators:          []validator.Int64{int64validator.AtLeast(1), int64validator.AlsoRequires(path.MatchRoot("job_cpu_cores"))},
+			},
+			"private_repos_only": schema.BoolAttribute{
+				Optional:            true,
+				Computed:            true,
+				Default:             booldefault.StaticBool(false),
+				MarkdownDescription: "For a `host` pool: run only jobs of private repositories. `false` unless set.",
+			},
 		},
 	}
 }
@@ -95,6 +125,9 @@ func (r *poolResource) ValidateConfig(ctx context.Context, req resource.Validate
 			resp.Diagnostics.AddAttributeError(path.Root("image_id"), "A host pool has no image", "Leave image_id out, or make the pool isolation = \"vm\".")
 		}
 		return
+	}
+	if !m.JobCPUCores.IsNull() || !m.JobMemoryMB.IsNull() || m.PrivateReposOnly.ValueBool() {
+		resp.Diagnostics.AddError("These settings are for a host pool", "Leave out job_cpu_cores, job_memory_mb and private_repos_only, or make the pool isolation = \"host\".")
 	}
 	if m.ImageID.IsNull() {
 		resp.Diagnostics.AddAttributeError(path.Root("image_id"), "A VM pool needs an image", "Give image_id, or make the pool isolation = \"host\".")
@@ -124,6 +157,11 @@ func (r *poolResource) read(ctx context.Context, id string, m *poolModel) (found
 	} else {
 		m.SpillAfterSeconds = types.Int64Null()
 	}
+	m.JobCPUCores, m.JobMemoryMB = types.Float64Null(), types.Int64Null()
+	if p.JobNeeds != nil {
+		m.JobCPUCores, m.JobMemoryMB = types.Float64Value(p.JobNeeds.CPUCores), types.Int64Value(p.JobNeeds.MemoryMB)
+	}
+	m.PrivateReposOnly = types.BoolValue(p.PrivateReposOnly)
 	return true, diags
 }
 
@@ -140,6 +178,13 @@ func (r *poolResource) Create(ctx context.Context, req resource.CreateRequest, r
 	}
 	if !plan.ImageID.IsNull() {
 		body["image_id"] = plan.ImageID.ValueString()
+	}
+	// With the pool and not after it, so that it never takes a job these would have kept out.
+	if needs := plan.jobNeeds(); needs != nil {
+		body["job_needs"] = needs
+	}
+	if plan.PrivateReposOnly.ValueBool() {
+		body["private_repos_only"] = true
 	}
 	var created struct {
 		ID string `json:"id"`
@@ -196,6 +241,12 @@ func (r *poolResource) Update(ctx context.Context, req resource.UpdateRequest, r
 		} else {
 			patch["spill_after_seconds"] = plan.SpillAfterSeconds.ValueInt64()
 		}
+	}
+	if !plan.JobCPUCores.Equal(state.JobCPUCores) || !plan.JobMemoryMB.Equal(state.JobMemoryMB) {
+		patch["job_needs"] = plan.jobNeeds()
+	}
+	if !plan.PrivateReposOnly.Equal(state.PrivateReposOnly) {
+		patch["private_repos_only"] = plan.PrivateReposOnly.ValueBool()
 	}
 	if len(patch) > 0 {
 		if err := r.c.do(ctx, http.MethodPatch, p, patch, nil); err != nil {

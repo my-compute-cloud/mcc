@@ -347,3 +347,27 @@ func TestUrgentRunsNeedAnOwnerWhoAllowsWorkOnTheHost(t *testing.T) {
 		t.Errorf("%v", f)
 	}
 }
+
+// A workflow cannot say what its job needs. Its pool can, and the control plane passes that on.
+func TestAGitHubJobIsTakenByWhatItsPoolSaysItNeeds(t *testing.T) {
+	p := taskPolicy(t, filepath.Join(t.TempDir(), "record"), "sleep 30")
+	p.AllowedGitHubURLs = []string{acme}
+	p.HostTasks.Admit, p.HostTasks.GitHubRunner = "compute", true
+	cp, _, _ := startHostAgent(t, p, oneRunner(stubRunner(t, filepath.Join(t.TempDir(), "job"))), func(o *Options) {
+		o.machine = func() machineNow {
+			return machineNow{cpus: 8, total: 64 * gib, available: 12 * gib, pressure: "normal"}
+		}
+	})
+	<-cp.hellos
+	cp.next(isType("capacity"))
+	// Beside this run, the host has about 3 GB to give and is not idle.
+	cp.send(needing(taskStart("t1", "build", nil, 0), 500, 1024))
+	cp.next(status("t1", "running"))
+
+	cp.send(hostStart("h1", jitFor(acme)))
+	if f := cp.next(status("h1", "failed")); f["code"] != "refused_capacity" || !strings.Contains(f["reason"].(string), "needs 6144 MB") {
+		t.Errorf("one of unknown size: %v", f)
+	}
+	cp.send(needing(hostStart("h2", jitFor(acme)), 500, 512))
+	cp.next(status("h2", "running"))
+}

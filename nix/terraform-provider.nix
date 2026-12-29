@@ -14,7 +14,7 @@ buildGoModule {
   pname = "terraform-provider-mcc";
   inherit version;
   src = lib.cleanSource ../terraform-provider-mcc;
-  vendorHash = "sha256-L59iG3RdHEkwEXijtOa0uV9Upw5GD/JOaG7qPJfvOeo=";
+  vendorHash = "sha256-pe289LnlmIKglPbvIfnhqD4itfK3XgX6tbqzR3Ia37A=";
   ldflags = [
     "-s"
     "-w"

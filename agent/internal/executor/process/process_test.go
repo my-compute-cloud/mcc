@@ -289,6 +289,67 @@ trap 'echo told; ls -A; kill -9 $child; exit 7' TERM; touch "` + ready + `"; wai
 	}
 }
 
+func TestWorkThatHasBegunCanBeWarned(t *testing.T) {
+	p := newProcess(t)
+	h := start(t, p, "w2", executor.StartOptions{})
+	defer p.Stop(context.Background(), h)
+	ready := filepath.Join(t.TempDir(), "ready")
+	begun := func() bool { _, err := os.Stat(ready); return err == nil }
+	code := make(chan int, 1)
+
+	// A look at what all work uses is under way, which starting work waits for.
+	p.sampling.Lock()
+	go func() {
+		c, _ := p.Exec(context.Background(), h, executor.Command{Script: `trap 'exit 7' TERM; touch "` + ready + `"; while :; do sleep 0.05; done`})
+		code <- c
+	}()
+	for i := 0; i < 50 && !begun(); i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if begun() {
+		if err := p.Warn(context.Background(), h); err != nil {
+			t.Errorf("the work runs: %v", err)
+		}
+	}
+	p.sampling.Unlock()
+
+	waitFor(t, begun)
+	if err := p.Warn(context.Background(), h); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case c := <-code:
+		if c != 7 {
+			t.Errorf("exit %d", c)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the work was not told")
+	}
+}
+
+func TestWorkStoppedAsItBeginsDoesNotRun(t *testing.T) {
+	p := newProcess(t)
+	h := start(t, p, "w3", executor.StartOptions{})
+	ran := filepath.Join(t.TempDir(), "ran")
+	failed := make(chan error, 1)
+	p.sampling.Lock()
+	go func() {
+		_, err := p.Exec(context.Background(), h, executor.Command{Script: `touch "` + ran + `"`})
+		failed <- err
+	}()
+	time.Sleep(100 * time.Millisecond) // Exec has the work, and waits to begin it
+	if err := p.Stop(context.Background(), h); err != nil {
+		t.Error(err)
+	}
+	p.sampling.Unlock()
+	if err := <-failed; err == nil {
+		t.Error("work that was stopped ran")
+	}
+	if _, err := os.Stat(ran); err == nil {
+		t.Error("work that was stopped left a file")
+	}
+}
+
 func TestUsageIsOfEverythingTheWorkStarted(t *testing.T) {
 	if _, err := exec.LookPath("perl"); err != nil {
 		t.Skip("no perl to start a session with")
