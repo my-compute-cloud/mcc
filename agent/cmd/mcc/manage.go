@@ -295,7 +295,10 @@ type poolView struct {
 	// use; nil for the default. PrivateOnly is whether only private repositories' jobs run there.
 	JobNeeds    *jobNeeds `json:"job_needs"`
 	PrivateOnly bool      `json:"private_repos_only"`
-	Image       *struct {
+	// KeepsPlace is whether nothing younger starts on a host while one of the pool's tasks waits
+	// for room there.
+	KeepsPlace bool `json:"keeps_place"`
+	Image      *struct {
 		Name   string `json:"name"`
 		Source string `json:"source"`
 		// WarmVMs is how many VMs of the image the hosts of its pools keep booted and waiting,
@@ -346,7 +349,7 @@ func (p poolView) runs() string {
 }
 
 func pool(args []string) error {
-	const usage = "mcc pool list | show POOL | create NAME --label LABEL (--image IMAGE | --isolation host) | rename POOL NAME | set-image POOL IMAGE | add-host POOL HOST | remove-host POOL HOST | set-priority POOL HOST N | set-spill POOL (SECONDS | never) | set-job-needs POOL (CPUS MEMORY_MB | default) | set-private-only POOL (yes | no) | clear-flag POOL | rm POOL"
+	const usage = "mcc pool list | show POOL | create NAME --label LABEL (--image IMAGE | --isolation host) | rename POOL NAME | set-image POOL IMAGE | add-host POOL HOST | remove-host POOL HOST | set-priority POOL HOST N | set-spill POOL (SECONDS | never) | set-job-needs POOL (CPUS MEMORY_MB | default) | set-private-only POOL (yes | no) | set-keeps-place POOL (yes | no) | clear-flag POOL | rm POOL"
 	if len(args) == 0 {
 		return errors.New("usage: " + usage)
 	}
@@ -512,6 +515,22 @@ func pool(args []string) error {
 			return done("%s runs jobs of private repositories only.", k.args[0])
 		}
 		return done("%s runs jobs of public repositories too.", k.args[0])
+	case "set-keeps-place":
+		const usage = "mcc pool set-keeps-place POOL (yes | no)"
+		if err := k.need(2, usage); err != nil {
+			return err
+		}
+		if k.args[1] != "yes" && k.args[1] != "no" {
+			return errors.New("usage: " + usage)
+		}
+		keeps := k.args[1] == "yes"
+		if err := k.send(http.MethodPatch, "/api/v1/pools/"+seg(k.args[0]), map[string]bool{"keeps_place": keeps}, nil); err != nil {
+			return err
+		}
+		if keeps {
+			return done("While a task in %s waits for room on a host, nothing younger starts there, in a VM or on the host itself.", k.args[0])
+		}
+		return done("Younger work may pass tasks in %s that wait for room.", k.args[0])
 	case "clear-flag":
 		if err := k.need(1, "mcc pool clear-flag POOL"); err != nil {
 			return err
@@ -556,7 +575,7 @@ func printPools(pools []poolView) {
 	})
 }
 
-// printHostJobs says what a pool that runs its work on the host says of its GitHub jobs.
+// printHostJobs says what a pool that runs its work on the host says of its GitHub jobs and tasks.
 func printHostJobs(p poolView) {
 	if p.Isolation != "host" {
 		return
@@ -566,6 +585,9 @@ func printHostJobs(p poolView) {
 		fmt.Printf("Each GitHub job is expected to use %s.\n", p.JobNeeds)
 	}
 	fmt.Println(yes(p.PrivateOnly, "It runs jobs of private repositories only.", "It runs jobs of public repositories too."))
+	if p.KeepsPlace {
+		fmt.Println("While one of its tasks waits for room on a host, nothing younger starts there.")
+	}
 }
 
 // printPoolHosts lists a pool's hosts, the one it prefers first.

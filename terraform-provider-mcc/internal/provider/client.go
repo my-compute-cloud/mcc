@@ -151,6 +151,7 @@ type poolJSON struct {
 		MemoryMB int64   `json:"memory_mb"`
 	} `json:"job_needs"`
 	PrivateReposOnly bool `json:"private_repos_only"`
+	KeepsPlace       bool `json:"keeps_place"`
 	Image            *struct {
 		ID string `json:"id"`
 	} `json:"image"`

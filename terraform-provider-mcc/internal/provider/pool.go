@@ -38,6 +38,7 @@ type poolModel struct {
 	JobCPUCores       types.Float64 `tfsdk:"job_cpu_cores"`
 	JobMemoryMB       types.Int64   `tfsdk:"job_memory_mb"`
 	PrivateReposOnly  types.Bool    `tfsdk:"private_repos_only"`
+	KeepsPlace        types.Bool    `tfsdk:"keeps_place"`
 }
 
 // jobNeeds is the API's job_needs: what each GitHub job is expected to use, or nil for the default.
@@ -105,6 +106,12 @@ func (r *poolResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 				Default:             booldefault.StaticBool(false),
 				MarkdownDescription: "For a `host` pool: run only jobs of private repositories. `false` unless set.",
 			},
+			"keeps_place": schema.BoolAttribute{
+				Optional:            true,
+				Computed:            true,
+				Default:             booldefault.StaticBool(false),
+				MarkdownDescription: "For a `host` pool: while one of its tasks waits for room on a host, nothing younger starts there, in a VM or on the host itself. `false` unless set.",
+			},
 		},
 	}
 }
@@ -126,8 +133,8 @@ func (r *poolResource) ValidateConfig(ctx context.Context, req resource.Validate
 		}
 		return
 	}
-	if !m.JobCPUCores.IsNull() || !m.JobMemoryMB.IsNull() || m.PrivateReposOnly.ValueBool() {
-		resp.Diagnostics.AddError("These settings are for a host pool", "Leave out job_cpu_cores, job_memory_mb and private_repos_only, or make the pool isolation = \"host\".")
+	if !m.JobCPUCores.IsNull() || !m.JobMemoryMB.IsNull() || m.PrivateReposOnly.ValueBool() || m.KeepsPlace.ValueBool() {
+		resp.Diagnostics.AddError("These settings are for a host pool", "Leave out job_cpu_cores, job_memory_mb, private_repos_only and keeps_place, or make the pool isolation = \"host\".")
 	}
 	if m.ImageID.IsNull() {
 		resp.Diagnostics.AddAttributeError(path.Root("image_id"), "A VM pool needs an image", "Give image_id, or make the pool isolation = \"host\".")
@@ -162,6 +169,7 @@ func (r *poolResource) read(ctx context.Context, id string, m *poolModel) (found
 		m.JobCPUCores, m.JobMemoryMB = types.Float64Value(p.JobNeeds.CPUCores), types.Int64Value(p.JobNeeds.MemoryMB)
 	}
 	m.PrivateReposOnly = types.BoolValue(p.PrivateReposOnly)
+	m.KeepsPlace = types.BoolValue(p.KeepsPlace)
 	return true, diags
 }
 
@@ -185,6 +193,9 @@ func (r *poolResource) Create(ctx context.Context, req resource.CreateRequest, r
 	}
 	if plan.PrivateReposOnly.ValueBool() {
 		body["private_repos_only"] = true
+	}
+	if plan.KeepsPlace.ValueBool() {
+		body["keeps_place"] = true
 	}
 	var created struct {
 		ID string `json:"id"`
@@ -247,6 +258,9 @@ func (r *poolResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	}
 	if !plan.PrivateReposOnly.Equal(state.PrivateReposOnly) {
 		patch["private_repos_only"] = plan.PrivateReposOnly.ValueBool()
+	}
+	if !plan.KeepsPlace.Equal(state.KeepsPlace) {
+		patch["keeps_place"] = plan.KeepsPlace.ValueBool()
 	}
 	if len(patch) > 0 {
 		if err := r.c.do(ctx, http.MethodPatch, p, patch, nil); err != nil {
