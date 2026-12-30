@@ -18,6 +18,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/my-compute-cloud/mcc/agent/internal/agent"
 	"github.com/my-compute-cloud/mcc/agent/internal/api"
 	"github.com/my-compute-cloud/mcc/agent/internal/protocol"
 )
@@ -603,6 +604,8 @@ type hostView struct {
 	Name        string     `json:"name"`
 	Connected   bool       `json:"connected"`
 	Accepting   bool       `json:"accepting"`
+	Draining    string     `json:"draining"`
+	Drained     bool       `json:"drained"`
 	LastSeenAt  *time.Time `json:"last_seen_at"`
 	Version     string     `json:"agent_version"`
 	OS          string     `json:"os"`
@@ -662,6 +665,10 @@ func (h hostView) state() string {
 	switch {
 	case !h.Connected:
 		return "offline, seen " + ago(h.LastSeenAt)
+	case h.Drained:
+		return "drained, nothing running"
+	case h.Draining != "":
+		return "draining"
 	case !h.Accepting:
 		return "connected, taking no work now"
 	}
@@ -669,11 +676,16 @@ func (h hostView) state() string {
 }
 
 func host(args []string) error {
-	const usage = "mcc host list | show HOST | revoke HOST"
+	const usage = "mcc host list | show HOST | drain [--wait] HOST | resume HOST | revoke HOST"
 	if len(args) == 0 {
 		return errors.New("usage: " + usage)
 	}
-	k, cancel, err := start(flag.NewFlagSet("host "+args[0], flag.ExitOnError), args[1:])
+	fs := flag.NewFlagSet("host "+args[0], flag.ExitOnError)
+	wait := false
+	if args[0] == "drain" {
+		fs.BoolVar(&wait, "wait", false, "return once nothing is running on it")
+	}
+	k, cancel, err := start(fs, args[1:])
 	if err != nil {
 		return err
 	}
@@ -744,6 +756,31 @@ func host(args []string) error {
 			return nil
 		}
 		return fmt.Errorf("no host named %s", k.args[0])
+	case "drain", "resume":
+		if err := k.need(1, "mcc host "+args[0]+" HOST"); err != nil {
+			return err
+		}
+		var told struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		}
+		if err := k.send(http.MethodPost, "/api/v1/hosts/"+seg(k.args[0])+"/"+args[0], nil, &told); err != nil {
+			return err
+		}
+		if wait {
+			if !k.json {
+				fmt.Fprintf(os.Stderr, "Draining %s. Waiting for what runs there to finish...\n", told.Name)
+			}
+			return waitDrained(k, told.ID)
+		}
+		switch {
+		case k.json:
+		case args[0] == "drain":
+			fmt.Printf("Told %s to take no new work and finish what it has. `mcc host show %s` says when it is drained; `mcc host resume %s` undoes it.\n", told.Name, k.args[0], k.args[0])
+		default:
+			fmt.Printf("Told %s to take work again.\n", told.Name)
+		}
+		return nil
 	case "revoke":
 		if err := k.need(1, "mcc host revoke HOST"); err != nil {
 			return err
@@ -757,6 +794,47 @@ func host(args []string) error {
 		return nil
 	}
 	return errors.New("usage: " + usage)
+}
+
+// waitDrained returns once a host that was told to drain says nothing is left running on it.
+// That may take hours, so a control plane or a host that is away for a moment, as one that
+// switches to a newer agent is, does not end the wait.
+func waitDrained(k *cmd, id string) error {
+	const patience = 2 * time.Minute
+	well := time.Now() // when it was last seen draining, or else when it was told to
+	for {
+		var h struct {
+			Name      string `json:"name"`
+			Connected bool   `json:"connected"`
+			Draining  string `json:"draining"`
+			Drained   bool   `json:"drained"`
+		}
+		_, err := k.c.Do(k.ctx, http.MethodGet, "/api/v1/hosts/"+seg(id), nil, &h)
+		draining := err == nil && h.Connected && h.Draining == agent.DrainOwner
+		if draining {
+			well = time.Now()
+		}
+		switch {
+		case k.ctx.Err() != nil:
+			return errors.New("stopped waiting; the host is still draining. `mcc host resume` lets it take work again")
+		case draining && h.Drained:
+			if !k.json {
+				fmt.Printf("%s is drained: nothing is running on it, and it can be switched off. It takes work again once it is back.\n", h.Name)
+			}
+			return nil
+		case time.Since(well) < patience:
+		case err != nil:
+			return err
+		case !h.Connected:
+			return fmt.Errorf("%s is no longer connected, so whether it finished is not known", h.Name)
+		default:
+			return fmt.Errorf("%s is not draining: it was let take work again, or its agent was restarted", h.Name)
+		}
+		select {
+		case <-k.ctx.Done():
+		case <-time.After(2 * time.Second):
+		}
+	}
 }
 
 func printHosts(hosts []hostView) {
@@ -885,12 +963,12 @@ func (p params) Set(v string) error {
 }
 
 func task(args []string) error {
-	const usage = "mcc task list | show TASK | cancel TASK | run --pool POOL (NAME [--param KEY=VALUE]... | --script FILE) [--timeout SECONDS] [--cpu-cores N --memory-mb N] [--urgent] [--wait]"
+	const usage = "mcc task list | show TASK | cancel TASK | run --pool POOL|HOST (NAME [--param KEY=VALUE]... | --script FILE) [--timeout SECONDS] [--cpu-cores N --memory-mb N] [--urgent] [--wait]"
 	if len(args) == 0 {
 		return errors.New("usage: " + usage)
 	}
 	fs := flag.NewFlagSet("task "+args[0], flag.ExitOnError)
-	poolName := fs.String("pool", "", "the pool to run it in")
+	poolName := fs.String("pool", "", "the pool to run it in, or the name or id of a host to run it on that machine")
 	script := fs.String("script", "", "a file holding a shell script to run in a VM, or - for standard input")
 	timeout := fs.Int("timeout", 0, "seconds it may run; the host's own limit still applies")
 	cpuCores := fs.Float64("cpu-cores", 0, "CPUs it is expected to use on average, for a host that takes work by compute; goes with --memory-mb")
@@ -1063,7 +1141,7 @@ func webhook(args []string) error {
 		return errors.New("usage: " + usage)
 	}
 	fs := flag.NewFlagSet("webhook "+args[0], flag.ExitOnError)
-	poolName := fs.String("pool", "", "the pool its task runs in")
+	poolName := fs.String("pool", "", "the pool its task runs in, or the name or id of a host")
 	taskName := fs.String("task", "", "the declared task a delivery starts")
 	script := fs.String("script", "", "a file holding a shell script a delivery runs in a VM")
 	p := params{}

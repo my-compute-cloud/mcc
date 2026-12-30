@@ -332,7 +332,7 @@ func inspect(ctx context.Context, dir string) *report {
 		r.bad("not_connected", "The agent is running but the control plane does not see it connected.", "It may be unable to reach "+state.ServerURL+"; its log says why.")
 	}
 	if len(me.Pools) == 0 {
-		r.bad("host_in_no_pool", "This host is in no pool, so it is given no work.", "`mcc pool add-host POOL "+me.Name+"`.")
+		r.bad("host_in_no_pool", "This host is in no pool, so it is given no work but tasks sent to it by name.", "`mcc pool add-host POOL "+me.Name+"`.")
 	}
 
 	var images []imageView

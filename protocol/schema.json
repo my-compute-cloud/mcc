@@ -6,7 +6,7 @@
   "x-protocol-versions": [1],
   "x-directions": {
     "agent": ["hello", "capacity", "policy", "status", "heartbeat", "output", "tailnet"],
-    "server": ["challenge", "welcome", "reject", "start", "stop", "config", "attach", "detach", "tailnet_join"]
+    "server": ["challenge", "welcome", "reject", "start", "stop", "config", "attach", "detach", "tailnet_join", "drain"]
   },
   "$defs": {
     "Platform": {
@@ -221,7 +221,9 @@
         "tasks": { "type": "array", "items": { "$ref": "#/$defs/TaskCapacity" }, "description": "Tasks this host's owner has declared. Absent if none" },
         "scripts": { "type": "boolean", "description": "True if this host's owner lets free-form scripts run in its VMs. Absent or false otherwise" },
         "takes_awaited": { "type": "boolean", "description": "True while this host drains for an upgrade and for nothing else, and would still take a GitHub job in a VM that work holding the upgrade back may be waiting for: a start marked awaited, of an image it has ready. Absent or false otherwise, and from agents from before it" },
-        "draining": { "type": "string", "description": "Why this host takes no new work although it could: \"upgrade\" while a newer agent waits for it to be idle, \"owner\" when its owner asked, \"disk\" while a volume it keeps VMs or caches on is nearly full. Absent or empty otherwise" },
+        "draining": { "type": "string", "description": "Why this host takes no new work although it could: \"upgrade\" while a newer agent waits for it to be idle, \"owner\" when its owner asked, on the host or through the control plane, \"disk\" while a volume it keeps VMs or caches on is nearly full. Absent or empty otherwise" },
+        "drained": { "type": "boolean", "description": "True while this host drains and has nothing in hand for any cloud: no work, no status still to deliver and no image being fetched. Switching it off then loses nothing. Absent or false otherwise, and from agents from before it" },
+        "takes_drain": { "type": "boolean", "description": "True if this cloud may tell the host to drain, with a drain message. Draining is the whole machine's, so on a machine in several clouds only the first may. Absent or false otherwise, and from agents from before it" },
         "room": { "$ref": "#/$defs/HostRoom", "description": "Present only on a host that takes work on the host itself by compute. host_slots_free is then how many runs of the usual size there is room for" },
         "urgent_free": { "type": "integer", "description": "How many more small urgent runs this host takes on itself past its ordinary limits now: past its slots, a task's max_concurrent, its CPUs and the memory its owner keeps free, but not past the memory it has. Absent or 0 when it takes none, and from agents that do not know urgent runs" },
         "output_address": { "type": "string", "description": "host:port where this host gives a task's output to a caller that shows the task's secret. Absent unless its owner turned that on" },
@@ -396,6 +398,15 @@
         "reason": { "type": "string" }
       },
       "required": ["assignment_id"]
+    },
+    "Drain": {
+      "type": "object",
+      "x-message": "drain",
+      "description": "Someone who manages this host asks it to take no new work and let what it has finish, or to take work again: what `mcc drain` and `mcc resume` do on the host itself. Sent only to a host that says takes_drain, which answers with its capacity. It is not remembered: an agent that starts again takes work.",
+      "properties": {
+        "drain": { "type": "boolean", "description": "True to drain, false to take work again" }
+      },
+      "required": ["drain"]
     },
     "Attach": {
       "type": "object",

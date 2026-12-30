@@ -7,6 +7,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/my-compute-cloud/mcc/agent/internal/config"
 	"github.com/my-compute-cloud/mcc/agent/internal/protocol"
 )
 
@@ -23,7 +24,7 @@ import (
 // Why an agent is draining, as the control plane and `mcc check` are told.
 const (
 	DrainUpgrade = "upgrade" // a newer version is installed and waits for the agent to be idle
-	DrainOwner   = "owner"   // the host's owner asked, with `mcc drain`
+	DrainOwner   = "owner"   // the host's owner asked, with `mcc drain` or from the control plane
 	DrainDisk    = "disk"    // a volume it keeps VMs or caches on is nearly full
 )
 
@@ -33,12 +34,61 @@ func (a *Agent) Drain(reason string) {
 	a.mu.Lock()
 	already := a.draining[reason]
 	a.draining[reason] = true
+	ctx := a.runCtx
 	a.mu.Unlock()
 	if !already {
 		a.log.Info("draining: no new work is taken, and what is running goes on", "why", reason)
 		a.announce()
 		// No job will take a warm VM now.
 		a.refillWarm()
+		if ctx != nil {
+			go a.sayWhenDrained(ctx)
+		}
+	}
+}
+
+// sayWhenDrained tells every cloud once nothing is left in hand, for whoever waits for that to
+// switch the machine off. Work that ends is told of anyway; an image whose fetch fails is not.
+func (a *Agent) sayWhenDrained(ctx context.Context) {
+	t := time.NewTicker(200 * time.Millisecond)
+	defer t.Stop()
+	for a.Draining() != "" {
+		if a.Idle() {
+			a.announce()
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// drained reports whether the agent drains and has nothing left in hand.
+func (a *Agent) drained() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.drainingLocked() != "" && a.idleLocked()
+}
+
+// takesDrain reports whether this cloud may tell the machine to drain. A drain stops every
+// cloud's work, so it is only for the first: the one the machine's own policy is about. That
+// cloud gains nothing over its own work, which it could always withhold.
+func (c *cloud) takesDrain() bool { return c.name == config.DefaultCloud }
+
+// handleDrain is `mcc drain` or `mcc resume`, asked for through the control plane by someone who
+// manages this host: for a machine that cannot be reached any other way.
+func (c *cloud) handleDrain(m protocol.Drain) {
+	if !c.takesDrain() {
+		c.log.Warn("refusing to drain or resume: this cloud may not decide that for the machine")
+		return
+	}
+	c.log.Info("told by the control plane", "drain", m.Drain)
+	if m.Drain {
+		c.a.Drain(DrainOwner)
+	} else {
+		c.a.Resume(DrainOwner)
 	}
 }
 
@@ -69,9 +119,9 @@ func (a *Agent) Resume(reason string) {
 	a.announce()
 }
 
-// Draining is why the agent is draining, or "" if it is not. An upgrade is named first: it
-// is the one that ends by itself. A full disk comes before the owner's word, as the one that
-// needs something done about it.
+// Draining is why the agent is draining, or "" if it is not. The owner's word is named first:
+// it outlasts an upgrade (see drainedEnv) and a full disk, and only the owner takes it back.
+// An upgrade comes before a full disk, as the one that ends by itself.
 func (a *Agent) Draining() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -79,13 +129,10 @@ func (a *Agent) Draining() string {
 }
 
 func (a *Agent) drainingLocked() string {
-	switch {
-	case a.draining[DrainUpgrade]:
-		return DrainUpgrade
-	case a.draining[DrainDisk]:
-		return DrainDisk
-	case a.draining[DrainOwner]:
-		return DrainOwner
+	for _, why := range []string{DrainOwner, DrainUpgrade, DrainDisk} {
+		if a.draining[why] {
+			return why
+		}
 	}
 	return ""
 }
@@ -239,8 +286,8 @@ func (a *Agent) Activity() Activity {
 //	POST /v1/switch   become another build once idle: {"path": "...", "argv": [...]}; no path
 //	                  means the installed agent
 //
-// Nothing outside the host reaches it. Draining a host is its owner's to decide, as its
-// policy is.
+// Nothing outside the host reaches it. Of these, only draining and resuming can also be asked
+// for through the control plane (handleDrain).
 func (a *Agent) ControlHandler() http.Handler {
 	answer := func(w http.ResponseWriter) {
 		w.Header().Set("Content-Type", "application/json")

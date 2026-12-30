@@ -274,6 +274,9 @@ func New(o Options) *Agent {
 		local:       os.Getenv(localEnv) != "",
 		isolationOK: o.Executor.NetworkIsolationAvailable(),
 	}
+	if os.Getenv(drainedEnv) != "" {
+		a.draining[DrainOwner] = true
+	}
 	if o.SlotDir != "" {
 		a.warm = newWarmPool(a, o.SlotDir)
 	}
@@ -563,6 +566,11 @@ func (c *cloud) session(ctx context.Context) error {
 			if err := json.Unmarshal(raw, &m); err == nil {
 				c.applyConfig(ctx, m.Pools, m.Images)
 				c.sendCapacity()
+			}
+		case protocol.TypeDrain:
+			var m protocol.Drain
+			if err := json.Unmarshal(raw, &m); err == nil {
+				c.handleDrain(m)
 			}
 		case protocol.TypeTailnetJoin:
 			var m protocol.TailnetJoin
@@ -945,7 +953,7 @@ func (c *cloud) sendCapacity() {
 		HostSlotsTotal: hostTotal, HostSlotsFree: hostFree, Room: hostRoom, UrgentFree: urgentFree, Tasks: c.declaredTasks(),
 		OutputAddress: c.o.OutputAddress, OutputPin: c.o.OutputPin, OutputKey: outputKey, OutputKemKey: outputKEMKey,
 		Scripts:  c.policy().WorkloadAllowed("script"),
-		Draining: c.Draining(), TakesAwaited: c.takesAwaited(),
+		Draining: c.Draining(), TakesAwaited: c.takesAwaited(), Drained: c.a.drained(), TakesDrain: c.takesDrain(),
 	}
 	if c.capacityTaken != nil {
 		c.capacityTaken()

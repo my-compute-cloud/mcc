@@ -116,7 +116,7 @@ func usage() {
 You, signed in:
   auth login | logout | status | token   sign in through the browser
   status                                 pools, hosts and what is wrong
-  image | pool | host                    manage them
+  image | pool | host                    manage them; host drain [--wait] HOST empties one from afar
   task | webhook                         run work and see how it went
   token                                  API tokens
   github                                 which GitHub accounts send jobs here

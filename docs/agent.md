@@ -225,9 +225,44 @@ and a shutdown stop what is running. To empty a host first:
 mcc drain --wait
 ```
 
-takes no new work and returns once nothing is running; `mcc resume` undoes it. Only the
-host's owner can drain it: the agent listens for this on `agent.sock` in its state directory,
-which only its own account can open.
+takes no new work and returns once nothing is running; `mcc resume` undoes it. The agent
+listens for this on `agent.sock` in its state directory, which only its own account can open.
+
+### Draining a host from somewhere else
+
+A machine whose screen has frozen may still be running its work well, and can only be restarted
+by holding its power button. To lose none of that work, drain it first from another machine or a
+phone: open the host on the dashboard and press **Drain**, or
+
+```bash
+mcc host drain --wait HOST
+```
+
+It does what `mcc drain` does on the host. The dashboard says **Drained**, and the command
+returns, once nothing is left in hand: no job or task of any cloud, no status still to be
+delivered, no image being fetched. Then it can be switched off. **Take work again**, or
+`mcc host resume HOST`, undoes it.
+
+- **It waits for work, and stops none.** A task that may run for five hours may hold it that
+  long. `mcc task cancel` ends one that is not worth waiting for.
+- **It lasts until the agent is started again.** After the restart the host takes work by itself.
+  An agent that switches to a newer one meanwhile stays drained.
+- **Who may:** an admin of the cloud, or whoever added the host.
+- **On a machine in several clouds** only the cloud `default` may, since it stops every cloud's
+  work. The others are told the host takes no work, as ever.
+- The host must be connected, with an agent that knows this. Of an older one the dashboard says so.
+
+If it is only the Dock that hangs, as when Mission Control freezes, restarting that may be all it
+takes. Where work on the host runs as the account that is logged in (`allow_same_user`, or `user`
+set to it), declare it as a [task](#tasks), and give it little to need so that a busy host has room:
+
+```json
+"restart-dock": { "command": ["/usr/bin/killall", "Dock"], "timeout_seconds": 30, "needs": { "cpu_cores": 0.1, "memory_mb": 64 } }
+```
+
+Then `mcc task run --pool HOST restart-dock` from anywhere runs it on that machine: a host's name
+or id does for a pool ([operations.md](operations.md#a-task-for-one-machine)), so every Mac can
+declare it. Try it before draining: a draining host takes no new tasks.
 
 ### When the disk is nearly full
 

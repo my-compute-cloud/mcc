@@ -17,6 +17,7 @@ const (
 	TypeReject      = "reject"
 	TypeStart       = "start"
 	TypeStop        = "stop"
+	TypeDrain       = "drain"
 	TypeAttach      = "attach"
 	TypeDetach      = "detach"
 	TypeOutput      = "output"
@@ -264,8 +265,12 @@ type Capacity struct {
 	Scripts bool `json:"scripts,omitempty"`
 	// True while this host drains for an upgrade and for nothing else, and would still take a GitHub job in a VM that work holding the upgrade back may be waiting for: a start marked awaited, of an image it has ready. Absent or false otherwise, and from agents from before it
 	TakesAwaited bool `json:"takes_awaited,omitempty"`
-	// Why this host takes no new work although it could: "upgrade" while a newer agent waits for it to be idle, "owner" when its owner asked, "disk" while a volume it keeps VMs or caches on is nearly full. Absent or empty otherwise
+	// Why this host takes no new work although it could: "upgrade" while a newer agent waits for it to be idle, "owner" when its owner asked, on the host or through the control plane, "disk" while a volume it keeps VMs or caches on is nearly full. Absent or empty otherwise
 	Draining string `json:"draining,omitempty"`
+	// True while this host drains and has nothing in hand for any cloud: no work, no status still to deliver and no image being fetched. Switching it off then loses nothing. Absent or false otherwise, and from agents from before it
+	Drained bool `json:"drained,omitempty"`
+	// True if this cloud may tell the host to drain, with a drain message. Draining is the whole machine's, so on a machine in several clouds only the first may. Absent or false otherwise, and from agents from before it
+	TakesDrain bool `json:"takes_drain,omitempty"`
 	// Present only on a host that takes work on the host itself by compute. host_slots_free is then how many runs of the usual size there is room for
 	Room HostRoom `json:"room,omitzero"`
 	// How many more small urgent runs this host takes on itself past its ordinary limits now: past its slots, a task's max_concurrent, its CPUs and the memory its owner keeps free, but not past the memory it has. Absent or 0 when it takes none, and from agents that do not know urgent runs
@@ -452,6 +457,15 @@ type Stop struct {
 	ID           string `json:"id"`
 	AssignmentID string `json:"assignment_id"`
 	Reason       string `json:"reason,omitempty"`
+}
+
+// Drain: Someone who manages this host asks it to take no new work and let what it has finish, or to take work again: what `mcc drain` and `mcc resume` do on the host itself. Sent only to a host that says takes_drain, which answers with its capacity. It is not remembered: an agent that starts again takes work.
+type Drain struct {
+	Type string `json:"type"`
+	V    int    `json:"v"`
+	ID   string `json:"id"`
+	// True to drain, false to take work again
+	Drain bool `json:"drain"`
 }
 
 // Attach: A caller wants a task's output relayed. The control plane passes this on and understands none of it but the ids: client_key, kem_ciphertext and salt agree a secret with the host, and auth is the task's secret sealed under a key made from it, bound to the task, the offset and follow.

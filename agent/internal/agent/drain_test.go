@@ -406,3 +406,111 @@ func TestAnUpgradeThatFailsLeavesTheAgentTakingWork(t *testing.T) {
 	cp.send(startMsg("after"))
 	cp.next(status("after", "running"))
 }
+
+func saysDrained(want bool) func(map[string]any) bool {
+	return func(m map[string]any) bool {
+		got, _ := m["drained"].(bool)
+		return m["type"] == "capacity" && m["draining"] == DrainOwner && got == want
+	}
+}
+
+func TestTheControlPlaneDrainsTheHostAndIsToldWhenNothingIsLeft(t *testing.T) {
+	f := fake.New()
+	f.Block = true
+	a, cp, _ := startOwned(t, f)
+	cp.send(startMsg("d1"))
+	cp.next(status("d1", "running"))
+
+	cp.send(map[string]any{"type": "drain", "drain": true})
+	if m := cp.next(saysDrained(false)); m["accepting"] != false || m["takes_drain"] != true {
+		t.Fatalf("capacity %v", m)
+	}
+	cp.send(startMsg("d2"))
+	refusedForCapacity(t, cp, "d2", "a start while drained from afar")
+	cp.send(map[string]any{"type": "stop", "assignment_id": "d1"})
+	cp.next(status("d1", "finished"))
+	cp.next(saysDrained(true))
+
+	cp.send(map[string]any{"type": "drain", "drain": false})
+	cp.next(capacityWith(true, ""))
+	if a.Draining() != "" {
+		t.Fatalf("still draining: %q", a.Draining())
+	}
+}
+
+// An image whose fetch fails is told of by nothing else.
+func TestAHostIsDrainedOnceAnImageItWasFetchingIsNotAnyMore(t *testing.T) {
+	a, cp, _ := startOwned(t, fake.New())
+	a.mu.Lock()
+	a.preparing["ghcr.io/x/slow"] = "slow"
+	a.mu.Unlock()
+	a.Drain(DrainOwner)
+	cp.next(saysDrained(false))
+	a.mu.Lock()
+	delete(a.preparing, "ghcr.io/x/slow")
+	a.mu.Unlock()
+	cp.next(saysDrained(true))
+}
+
+func TestOnlyTheFirstCloudMayDrainTheMachine(t *testing.T) {
+	machine := config.DefaultPolicy()
+	a, cps := startClouds(t, machine, fake.New(),
+		Cloud{Name: "default", Policy: machine},
+		Cloud{Name: "acme", Policy: forCloud(t, machine, config.CloudPolicy{})})
+	mine, acme := cps[0], cps[1]
+	<-mine.hellos
+	<-acme.hellos
+	if m := acme.next(isType("capacity")); m["takes_drain"] == true {
+		t.Fatalf("another cloud was told it may drain the machine: %v", m)
+	}
+	acme.send(map[string]any{"type": "drain", "drain": true})
+	acme.send(startMsg("a1")) // handled after it
+	acme.next(status("a1", "running"))
+	if a.Draining() != "" {
+		t.Fatal("another cloud drained the machine")
+	}
+	// The first may, and every cloud is told.
+	mine.send(map[string]any{"type": "drain", "drain": true})
+	mine.next(capacityWith(false, "owner"))
+	acme.next(capacityWith(false, "owner"))
+	acme.send(map[string]any{"type": "drain", "drain": false})
+	time.Sleep(100 * time.Millisecond)
+	if a.Draining() != DrainOwner {
+		t.Fatal("another cloud took back the drain")
+	}
+}
+
+func TestAnUpgradeKeepsTheHostDrained(t *testing.T) {
+	for _, drained := range []bool{true, false} {
+		a, _, ctx := startOwned(t, fake.New())
+		if drained {
+			a.Drain(DrainOwner)
+		}
+		path := filepath.Join(t.TempDir(), "mcc-agent")
+		installAgent(t, path, "one")
+		given := make(chan []string, 1)
+		go a.WatchUpgrade(ctx, Upgrade{
+			Path: path, Argv: []string{path}, Every: 10 * time.Millisecond,
+			Exec: func(_ string, _, env []string) error {
+				given <- env
+				select {}
+			},
+		})
+		time.Sleep(30 * time.Millisecond)
+		installAgent(t, path, "another")
+		env := <-given
+		if got := slices.Contains(env, drainedEnv+"=1"); got != drained {
+			t.Fatalf("drained %v, and the next agent is told %v", drained, got)
+		}
+	}
+	t.Setenv(drainedEnv, "1")
+	next := New(Options{Policy: config.DefaultPolicy(), Executor: fake.New(), Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if next.Draining() != DrainOwner {
+		t.Fatalf("the next agent drains for %q", next.Draining())
+	}
+	// Once it is resumed, the one after it is not told to drain.
+	next.Resume(DrainOwner)
+	if env := next.keepDrained(os.Environ()); slices.Contains(env, drainedEnv+"=1") {
+		t.Fatal("a resumed agent hands on that it is drained")
+	}
+}

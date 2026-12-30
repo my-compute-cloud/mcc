@@ -145,7 +145,7 @@ func (a *Agent) WatchUpgrade(ctx context.Context, u Upgrade) {
 				} else {
 					env = without(env, localEnv)
 				}
-				err := u.Exec(to.path, to.argv, env)
+				err := u.Exec(to.path, to.argv, a.keepDrained(env))
 				a.log.Error("that agent could not be started; carrying on with this one", "path", to.path, "err", err)
 			}
 			a.Resume(DrainUpgrade)
@@ -164,7 +164,7 @@ func (a *Agent) WatchUpgrade(ctx context.Context, u Upgrade) {
 		}
 		a.log.Info("switching to the installed agent")
 		// What is installed is never a build its owner put in the service's place.
-		err = u.Exec(u.Path, u.Argv, without(os.Environ(), localEnv))
+		err = u.Exec(u.Path, u.Argv, a.keepDrained(without(os.Environ(), localEnv)))
 		// Still here: it could not be started. Go on as before, and leave that one alone.
 		a.log.Error("the installed agent could not be started; carrying on with this one", "err", err)
 		failed, _ = installed(u.Path)
@@ -211,6 +211,23 @@ func (a *Agent) awaitSwitch(ctx context.Context, u Upgrade, running string) bool
 // localEnv marks an agent that its owner put in the service's place with `mcc use`, so that it
 // can say so. It is set for the build that is switched to and removed on the way back.
 const localEnv = "MCC_LOCAL_BUILD"
+
+// drainedEnv tells the agent that takes this one's place that the owner has drained the host.
+// Someone about to switch the machine off must not find that an upgrade had it take work again.
+// It is only ever in the environment of an agent another became, so one the service starts, as
+// after a reboot, takes work.
+const drainedEnv = "MCC_DRAINED"
+
+// keepDrained is env for the next agent, saying whether the owner has drained this one.
+func (a *Agent) keepDrained(env []string) []string {
+	env = without(env, drainedEnv)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.draining[DrainOwner] {
+		env = append(env, drainedEnv+"=1")
+	}
+	return env
+}
 
 func without(env []string, name string) []string {
 	out := env[:0:0]
