@@ -362,6 +362,7 @@ func run(args []string) error {
 				SccacheUnusedFor:      r.SccacheUnusedFor(),
 				ActionsCacheUnusedFor: r.ActionsCacheUnusedFor(),
 				NixUnusedFor:          r.NixUnusedFor(),
+				GitMinLoose:           cache.GitMinLoose,
 			}
 			go jc.Prune()
 			c.Cache = jc

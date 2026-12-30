@@ -10,8 +10,8 @@ package cache
 //
 // Nothing here deletes what a job needs to be correct, only what makes it faster: a build that
 // finds a crate missing builds it again, and a lookup that misses asks again. The git object
-// store is left whole: a checkout a task kept between runs may borrow objects from it, and
-// would be broken without them. cache_max_gb still deletes whole caches, least recently used
+// store loses only copies of what it still has (gitstore.go): a checkout a task kept between runs
+// may borrow objects from it, and would be broken without them. cache_max_gb still deletes whole caches, least recently used
 // first, when all of them together are too large (Prune).
 
 import (
@@ -43,7 +43,13 @@ type Retention struct {
 	ActionsCacheUnusedFor time.Duration
 	// NixUnusedFor is the same for a path in the cache's Nix binary cache (TrimNix).
 	NixUnusedFor time.Duration
+	// GitMinLoose is how much of the git object store may be outside its largest pack before
+	// the store is compacted into one (compactGit). Zero leaves it as it is.
+	GitMinLoose int64
 }
+
+// GitMinLoose is the GitMinLoose of every cache.
+const GitMinLoose = 1e9
 
 // DefaultRetention is the retention a cache has unless the owner's policy says otherwise.
 func DefaultRetention() Retention {
@@ -53,6 +59,7 @@ func DefaultRetention() Retention {
 		SccacheUnusedFor:      14 * day,
 		ActionsCacheUnusedFor: 7 * day,
 		NixUnusedFor:          NixUnusedFor,
+		GitMinLoose:           GitMinLoose,
 	}
 }
 
@@ -177,7 +184,12 @@ func (m *Manager) retainUnit(unit string, index map[string]time.Time, now time.T
 	}
 	u.Parts, u.SizeBytes = measureParts(dir, trimmed)
 	for _, p := range trimmed {
-		if p.RemovedItems > 0 {
+		switch {
+		case p.Part == "git" && p.Note != "":
+			m.Log.Warn("a cache's git store was left as it is", "cache", unit, "reason", p.Note)
+		case p.Part == "git" && p.RemovedItems > 0:
+			m.Log.Info("compacted a cache's git store", "cache", unit, "packs", p.RemovedItems, "freed_mb", p.RemovedBytes>>20)
+		case p.RemovedItems > 0:
 			m.Log.Info("deleted from a cache what no job has used lately", "cache", unit, "part", p.Part, "items", p.RemovedItems, "freed_mb", p.RemovedBytes>>20)
 		}
 	}
@@ -223,6 +235,11 @@ func (m *Manager) trim(dir string, now time.Time) map[string]*PartReport {
 	if r.NixUnusedFor > 0 {
 		n, freed := TrimNix(dir, now.Add(-r.NixUnusedFor))
 		out["nix"] = &PartReport{Part: "nix", Rule: "paths unused for " + days(r.NixUnusedFor), RemovedItems: n, RemovedBytes: freed}
+	}
+	if r.GitMinLoose > 0 {
+		if p := compactGit(dir, now, r.GitMinLoose); p != nil {
+			out["git"] = p
+		}
 	}
 	return out
 }

@@ -1499,6 +1499,7 @@ pass:
 | A file of a cache's sccache store | Unused for 14 days | `sccache_unused_days`: 14 |
 | An entry of a cache's [Actions cache](#github-actions-cache) | Unread for 7 days, as GitHub's; an unfinished upload after a day | `actions_cache_unused_days`: 7 |
 | A path of a cache's [Nix](#nix) binary cache | Unused for 14 days; also whenever a cache's last job lets go of it | `nix_unused_days`: 14 |
+| Copies in a cache's [git object store](#git-checkouts) | Over 1 GB of the store is outside its largest pack, or it has over 50 packs. It is packed into one, with every object still in it. Jobs of that repository wait meanwhile: about a minute for 45 GB. Needs `git` on the host | always |
 | A whole cache | The caches together are over `cache_max_gb`, least recently used first | `cache_max_gb` |
 | A [slot](#warm-vms) | No VM has it: its VM is gone and the slot could not be deleted then | always |
 | A job's VM (`mcc-<id>`, `mcc-warm-<id>`) | Its work has ended and it is not running: its deletion failed when the work ended | always |
@@ -1526,8 +1527,9 @@ What it never deletes:
 - **What you made**, unless `owner_vms` names it. A VM named like a job's VM (`mcc-<uuid>`)
   that the agent has no record of making is reported, not deleted: delete it with
   `tart delete` if it is one.
-- **A cache's git object store**, which a checkout a task kept may borrow from, and cargo's and
-  other tools' downloads, which grow slowly. `cache_max_gb` still bounds them.
+- **Any object of a cache's git object store**, which a checkout a task kept may borrow from:
+  only the copies go. And cargo's and other tools' downloads, which grow slowly.
+  `cache_max_gb` still bounds them.
 
 A crate is used when a build reads or writes any of its files. On a Mac a job works in a clone
 of its cache, and when it ends the time it last read each file is carried back with what it

@@ -266,7 +266,7 @@ func TestActionsCacheEntriesAndSccacheFilesAreTrimmedByAge(t *testing.T) {
 	put(t, filepath.Join(ac, "uploads", "going"), 100, now.Add(-time.Hour))
 	put(t, filepath.Join(dir, "sccache", "a", "b", "old"), 100, now.Add(-15*24*time.Hour))
 	put(t, filepath.Join(dir, "sccache", "a", "b", "new"), 100, now.Add(-13*24*time.Hour))
-	// The git object store is never trimmed: a kept checkout may borrow from it.
+	// No object leaves the git store, however old: a kept checkout may borrow from it.
 	put(t, filepath.Join(dir, "git", "objects.git", "objects", "pack", "pack-1.pack"), 100, now.Add(-300*24*time.Hour))
 	r := m.Retain()
 	for p, want := range map[string]bool{
@@ -283,7 +283,7 @@ func TestActionsCacheEntriesAndSccacheFilesAreTrimmedByAge(t *testing.T) {
 	if p := partOf(t, u, "actions-cache"); p.RemovedItems != 2 || p.RemovedBytes != 210 {
 		t.Errorf("actions-cache: %+v", p)
 	}
-	if p := partOf(t, u, "git"); p.Rule != "" || p.SizeBytes != 100 || p.OldestUse == nil {
+	if p := partOf(t, u, "git"); p.RemovedItems != 0 || p.SizeBytes != 100 || p.OldestUse == nil {
 		t.Errorf("git: %+v", p)
 	}
 	// The report is what a reader of the JSON sees.
