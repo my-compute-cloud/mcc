@@ -1,7 +1,8 @@
 # Terraform provider for My Compute Cloud
 
-Manages a cloud's images, its pools and which hosts are in each pool, from Terraform or
-OpenTofu. It does what `mcc image` and `mcc pool` do, kept in a configuration.
+Manages a cloud's images, its pools, which hosts are in each pool and where its events are sent,
+from Terraform or OpenTofu. It does what `mcc image`, `mcc pool` and `mcc subscription` do, kept
+in a configuration.
 
 Two things stay outside it:
 
@@ -54,6 +55,35 @@ what its policy and slots allow, and at most two of a macOS image.
 A pool's label cannot be one of GitHub's own runners' (`ubuntu-latest`, `macos-15`, ...): a
 runner of ours with such a label would be handed jobs written for GitHub's machines.
 
+## Example: problems told in Slack
+
+```hcl
+variable "slack_webhook_url" {
+  type      = string
+  default   = null
+  ephemeral = true
+}
+
+resource "mcc_subscription" "slack" {
+  name        = "slack"
+  url         = var.slack_webhook_url
+  url_version = 1
+}
+```
+
+```bash
+TF_VAR_slack_webhook_url="$(op read op://vault/item/field)" terraform apply
+```
+
+Whoever has a Slack webhook's address can post to its channel, so `url` is write-only: it is in
+neither the plan nor the state, and a state in a repository stays free of it. It is needed only
+to make the subscription and when `url_version` changes; other plans and applies run without it.
+Terraform cannot see that an address is new, here or on the dashboard: raise `url_version` to
+send it. Write-only values need Terraform or OpenTofu 1.11.
+
+For a program of yours instead, give its `https` address with `secret` and `secret_version`, which
+work the same way. What it is sent is in [Events](https://mycompute.cloud/docs/events#json).
+
 ## Signing in
 
 The provider acts with, in order:
@@ -73,6 +103,7 @@ both ([roles](https://mycompute.cloud/docs/clouds.html#roles)).
 | `mcc_image` | `name`, `source`, `platform` (`darwin` or `linux`; changing it makes a new image), `host_sources` (by host system), `warm_vms` (0 or more) |
 | `mcc_pool` | `name`, `label` (changing it makes a new pool), `isolation` (`vm` or `host`; likewise), `image_id`, `spill_after_seconds`; for a `host` pool, `job_cpu_cores` with `job_memory_mb`, and `private_repos_only` |
 | `mcc_pool_host` | `pool_id`, `host_id`, `priority` (higher is preferred) |
+| `mcc_subscription` | `name`, `url` with `url_version`, `problems` (codes; unset for every error and `demand_waiting`), `format` (`slack` or `json`, from the address unless set; changing it makes a new one); for `json`, `secret` with `secret_version`; gives `destination` |
 | `data "mcc_host"` | by `name`: `id`, `platform_os`, `platform_arch`, `connected`, `pools` |
 | `data "mcc_image"` | by `name`: `id`, `source`, `platform`, `host_sources`, `warm_vms` |
 
@@ -81,7 +112,8 @@ VMs](https://mycompute.cloud/docs/pools.html#warm) and [preferring a
 host](https://mycompute.cloud/docs/pools.html#priority).
 
 Existing ones can be imported: `terraform import mcc_pool.linux linux` (an id or a name),
-`terraform import mcc_image.ubuntu ubuntu-24.04`, and
+`terraform import mcc_image.ubuntu ubuntu-24.04`, `terraform import mcc_subscription.slack slack` (the
+apply after it needs `url`, and `secret` if it has one, and sends them), and
 `terraform import mcc_pool_host.studio linux/studio` (pool, then host).
 
 ## Installing

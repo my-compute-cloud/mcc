@@ -95,6 +95,10 @@ func main() {
 		err = task(os.Args[2:])
 	case "webhook":
 		err = webhook(os.Args[2:])
+	case "events":
+		err = events(os.Args[2:])
+	case "subscription":
+		err = subscription(os.Args[2:])
 	case "token":
 		err = token(os.Args[2:])
 	case "github":
@@ -118,6 +122,7 @@ You, signed in:
   status                                 pools, hosts and what is wrong
   image | pool | host                    manage them; host drain [--wait] HOST empties one from afar
   task | webhook                         run work and see how it went
+  events | subscription                  what went wrong and when, and where to send it (Slack, a URL)
   token                                  API tokens
   github                                 which GitHub accounts send jobs here
 

@@ -31,7 +31,7 @@ func (p *mccProvider) Metadata(_ context.Context, _ provider.MetadataRequest, re
 
 func (p *mccProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *provider.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Manages a My Compute Cloud's images, pools and which hosts are in each pool. " +
+		MarkdownDescription: "Manages a My Compute Cloud's images, pools, which hosts are in each pool and where its events are sent. " +
 			"Hosts themselves join by enrolling their agent, and what each host allows is its owner's policy; " +
 			"the provider does not manage either.",
 		Attributes: map[string]schema.Attribute{
@@ -88,7 +88,7 @@ func (p *mccProvider) Configure(ctx context.Context, req provider.ConfigureReque
 }
 
 func (p *mccProvider) Resources(context.Context) []func() resource.Resource {
-	return []func() resource.Resource{newImageResource, newPoolResource, newPoolHostResource}
+	return []func() resource.Resource{newImageResource, newPoolResource, newPoolHostResource, newSubscriptionResource}
 }
 
 func (p *mccProvider) DataSources(context.Context) []func() datasource.DataSource {

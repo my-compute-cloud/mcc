@@ -14,7 +14,7 @@ buildGoModule {
   pname = "terraform-provider-mcc";
   inherit version;
   src = lib.cleanSource ../terraform-provider-mcc;
-  vendorHash = "sha256-pe289LnlmIKglPbvIfnhqD4itfK3XgX6tbqzR3Ia37A=";
+  vendorHash = "sha256-ZXF6bUcZ7btiwKKKFSYnXjPZgjDtkXz0s6gcjDoPxiQ=";
   ldflags = [
     "-s"
     "-w"
@@ -29,7 +29,7 @@ buildGoModule {
   passthru = { inherit provider-source-address; };
 
   meta = {
-    description = "Terraform provider for My Compute Cloud: images, pools and the hosts in each";
+    description = "Terraform provider for My Compute Cloud: images, pools, the hosts in each and event subscriptions";
     homepage = "https://github.com/my-compute-cloud/mcc";
   };
 }
