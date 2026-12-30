@@ -263,6 +263,9 @@ func TestATaskInAVMIsGivenItsCacheAsAShare(t *testing.T) {
 		if _, err := os.Stat(shared.Path); err != nil {
 			t.Errorf("the cache was deleted while its task ran: %v", err)
 		}
+		// The agent prunes once more when the run has ended, and nothing waits for that: with
+		// the limit still set, it would write in the cache while the test's directory is deleted.
+		jobs.MaxBytes = 0
 	}
 	cp, _, _ := startAgentOpts(t, p, f, func(o *Options) { o.Cache = jobs })
 	<-cp.hellos
