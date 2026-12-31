@@ -146,6 +146,7 @@ type poolJSON struct {
 	Label             string `json:"label"`
 	Isolation         string `json:"isolation"`
 	SpillAfterSeconds *int64 `json:"spill_after_seconds"`
+	QueueTTLSeconds   *int64 `json:"queue_ttl_seconds"`
 	JobNeeds          *struct {
 		CPUCores float64 `json:"cpu_cores"`
 		MemoryMB int64   `json:"memory_mb"`

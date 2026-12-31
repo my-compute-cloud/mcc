@@ -298,7 +298,10 @@ type poolView struct {
 	// KeepsPlace is whether nothing younger starts on a host while one of the pool's tasks waits
 	// for room there.
 	KeepsPlace bool `json:"keeps_place"`
-	Image      *struct {
+	// QueueTTL is how many seconds its tasks may wait in the queue: 0 for as long as it takes, nil
+	// for the default.
+	QueueTTL *int `json:"queue_ttl_seconds"`
+	Image    *struct {
 		Name   string `json:"name"`
 		Source string `json:"source"`
 		// WarmVMs is how many VMs of the image the hosts of its pools keep booted and waiting,
@@ -349,7 +352,7 @@ func (p poolView) runs() string {
 }
 
 func pool(args []string) error {
-	const usage = "mcc pool list | show POOL | create NAME --label LABEL (--image IMAGE | --isolation host) | rename POOL NAME | set-image POOL IMAGE | add-host POOL HOST | remove-host POOL HOST | set-priority POOL HOST N | set-spill POOL (SECONDS | never) | set-job-needs POOL (CPUS MEMORY_MB | default) | set-private-only POOL (yes | no) | set-keeps-place POOL (yes | no) | clear-flag POOL | rm POOL"
+	const usage = "mcc pool list | show POOL | create NAME --label LABEL (--image IMAGE | --isolation host) | rename POOL NAME | set-image POOL IMAGE | add-host POOL HOST | remove-host POOL HOST | set-priority POOL HOST N | set-spill POOL (SECONDS | never) | set-queue-ttl POOL (SECONDS | never | default) | set-job-needs POOL (CPUS MEMORY_MB | default) | set-private-only POOL (yes | no) | set-keeps-place POOL (yes | no) | clear-flag POOL | rm POOL"
 	if len(args) == 0 {
 		return errors.New("usage: " + usage)
 	}
@@ -481,6 +484,22 @@ func pool(args []string) error {
 			return done("Work in %s waits for its highest priority hosts for as long as it is queued.", k.args[0])
 		}
 		return done("Work in %s waits up to %ds for its highest priority hosts, then may go to the next priority down.", k.args[0], *spill)
+	case "set-queue-ttl":
+		if err := k.need(2, "mcc pool set-queue-ttl POOL (SECONDS | never | default)"); err != nil {
+			return err
+		}
+		var ttl *int
+		if k.args[1] != "default" {
+			n, err := queueTTL(k.args[1])
+			if err != nil {
+				return err
+			}
+			ttl = &n
+		}
+		if err := k.send(http.MethodPatch, "/api/v1/pools/"+seg(k.args[0]), map[string]*int{"queue_ttl_seconds": ttl}, nil); err != nil {
+			return err
+		}
+		return done("Tasks in %s %s.", k.args[0], waits(ttl))
 	case "set-job-needs":
 		const usage = "mcc pool set-job-needs POOL (CPUS MEMORY_MB | default)"
 		var needs *jobNeeds
@@ -575,6 +594,29 @@ func printPools(pools []poolView) {
 	})
 }
 
+// queueTTL reads how long a task may wait in the queue: a number of seconds, or never to expire, which is 0.
+func queueTTL(s string) (int, error) {
+	if s == "never" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 1 {
+		return 0, fmt.Errorf("say how many seconds a task may wait in the queue, or never for one that does not expire, not %q", s)
+	}
+	return n, nil
+}
+
+// waits says how long tasks with such a queue_ttl_seconds wait.
+func waits(ttl *int) string {
+	switch {
+	case ttl == nil:
+		return "expire after the default time in the queue"
+	case *ttl == 0:
+		return "never expire in the queue"
+	}
+	return fmt.Sprintf("expire after %ds in the queue", *ttl)
+}
+
 // printHostJobs says what a pool that runs its work on the host says of its GitHub jobs and tasks.
 func printHostJobs(p poolView) {
 	if p.Isolation != "host" {
@@ -590,8 +632,11 @@ func printHostJobs(p poolView) {
 	}
 }
 
-// printPoolHosts lists a pool's hosts, the one it prefers first.
+// printPoolHosts says how long a pool's tasks wait, where it says so, and lists its hosts, the one it prefers first.
 func printPoolHosts(p poolView) {
+	if p.QueueTTL != nil {
+		fmt.Printf("Its tasks %s.\n", waits(p.QueueTTL))
+	}
 	if len(p.Hosts) == 0 {
 		return
 	}
@@ -985,7 +1030,7 @@ func (p params) Set(v string) error {
 }
 
 func task(args []string) error {
-	const usage = "mcc task list | show TASK | cancel TASK | run --pool POOL|HOST (NAME [--param KEY=VALUE]... | --script FILE) [--timeout SECONDS] [--cpu-cores N --memory-mb N] [--urgent] [--wait]"
+	const usage = "mcc task list | show TASK | cancel TASK | run --pool POOL|HOST (NAME [--param KEY=VALUE]... | --script FILE) [--timeout SECONDS] [--queue-ttl SECONDS|never] [--cpu-cores N --memory-mb N] [--urgent] [--wait]"
 	if len(args) == 0 {
 		return errors.New("usage: " + usage)
 	}
@@ -993,6 +1038,7 @@ func task(args []string) error {
 	poolName := fs.String("pool", "", "the pool to run it in, or the name or id of a host to run it on that machine")
 	script := fs.String("script", "", "a file holding a shell script to run in a VM, or - for standard input")
 	timeout := fs.Int("timeout", 0, "seconds it may run; the host's own limit still applies")
+	ttl := fs.String("queue-ttl", "", "seconds it may wait in the queue before it expires, or never; otherwise as its pool says")
 	cpuCores := fs.Float64("cpu-cores", 0, "CPUs it is expected to use on average, for a host that takes work by compute; goes with --memory-mb")
 	memoryMB := fs.Int("memory-mb", 0, "memory it is expected to use at its peak, in MB; goes with --cpu-cores")
 	urgent := fs.Bool("urgent", false, "someone waits for its answer: place it before other tasks, and on a full host if it needs little")
@@ -1094,6 +1140,13 @@ func task(args []string) error {
 		}
 		if *timeout > 0 {
 			body["timeout_seconds"] = *timeout
+		}
+		if *ttl != "" {
+			n, err := queueTTL(*ttl)
+			if err != nil {
+				return err
+			}
+			body["queue_ttl_seconds"] = n
 		}
 		if *cpuCores != 0 || *memoryMB != 0 {
 			if *cpuCores <= 0 || *memoryMB <= 0 {

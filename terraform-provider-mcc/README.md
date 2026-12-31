@@ -101,7 +101,7 @@ both ([roles](https://mycompute.cloud/docs/clouds.html#roles)).
 | | |
 |---|---|
 | `mcc_image` | `name`, `source`, `platform` (`darwin` or `linux`; changing it makes a new image), `host_sources` (by host system), `warm_vms` (0 or more) |
-| `mcc_pool` | `name`, `label` (changing it makes a new pool), `isolation` (`vm` or `host`; likewise), `image_id`, `spill_after_seconds`; for a `host` pool, `job_cpu_cores` with `job_memory_mb`, `private_repos_only` and `keeps_place` |
+| `mcc_pool` | `name`, `label` (changing it makes a new pool), `isolation` (`vm` or `host`; likewise), `image_id`, `spill_after_seconds`, `queue_ttl_seconds` (0: its tasks never expire); for a `host` pool, `job_cpu_cores` with `job_memory_mb`, `private_repos_only` and `keeps_place` |
 | `mcc_pool_host` | `pool_id`, `host_id`, `priority` (higher is preferred) |
 | `mcc_subscription` | `name`, `url` with `url_version`, `problems` (codes; unset for every error and `demand_waiting`), `format` (`slack` or `json`, from the address unless set; changing it makes a new one); for `json`, `secret` with `secret_version`; gives `destination` |
 | `data "mcc_host"` | by `name`: `id`, `platform_os`, `platform_arch`, `connected`, `pools` |

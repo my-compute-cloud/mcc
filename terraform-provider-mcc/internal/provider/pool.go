@@ -24,6 +24,9 @@ import (
 // maxSpillSeconds is the API's limit (control-plane/src/api/http.ts).
 const maxSpillSeconds = 7 * 86400
 
+// maxQueueTTLSeconds likewise.
+const maxQueueTTLSeconds = 30 * 86400
+
 type poolResource struct{ c *client }
 
 func newPoolResource() resource.Resource { return &poolResource{} }
@@ -35,6 +38,7 @@ type poolModel struct {
 	Isolation         types.String  `tfsdk:"isolation"`
 	ImageID           types.String  `tfsdk:"image_id"`
 	SpillAfterSeconds types.Int64   `tfsdk:"spill_after_seconds"`
+	QueueTTLSeconds   types.Int64   `tfsdk:"queue_ttl_seconds"`
 	JobCPUCores       types.Float64 `tfsdk:"job_cpu_cores"`
 	JobMemoryMB       types.Int64   `tfsdk:"job_memory_mb"`
 	PrivateReposOnly  types.Bool    `tfsdk:"private_repos_only"`
@@ -88,6 +92,12 @@ func (r *poolResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 				MarkdownDescription: "How long work waits for the pool's highest priority hosts before it may go to a lower " +
 					"one. Unset to wait for as long as it is queued.",
 				Validators: []validator.Int64{int64validator.Between(0, maxSpillSeconds)},
+			},
+			"queue_ttl_seconds": schema.Int64Attribute{
+				Optional: true,
+				MarkdownDescription: "How long the pool's tasks may wait in the queue before they expire, unless one says its own. " +
+					"`0` for tasks that never expire. Unset for the default. GitHub's jobs do not expire here.",
+				Validators: []validator.Int64{int64validator.Between(0, maxQueueTTLSeconds)},
 			},
 			"job_cpu_cores": schema.Float64Attribute{
 				Optional: true,
@@ -164,6 +174,7 @@ func (r *poolResource) read(ctx context.Context, id string, m *poolModel) (found
 	} else {
 		m.SpillAfterSeconds = types.Int64Null()
 	}
+	m.QueueTTLSeconds = types.Int64PointerValue(p.QueueTTLSeconds)
 	m.JobCPUCores, m.JobMemoryMB = types.Float64Null(), types.Int64Null()
 	if p.JobNeeds != nil {
 		m.JobCPUCores, m.JobMemoryMB = types.Float64Value(p.JobNeeds.CPUCores), types.Int64Value(p.JobNeeds.MemoryMB)
@@ -206,10 +217,16 @@ func (r *poolResource) Create(ctx context.Context, req resource.CreateRequest, r
 	}
 	// The pool exists from here, so it is in the state even if what follows fails.
 	plan.ID = types.StringValue(created.ID)
+	after := map[string]any{}
 	if !plan.SpillAfterSeconds.IsNull() {
-		body := map[string]any{"spill_after_seconds": plan.SpillAfterSeconds.ValueInt64()}
-		if err := r.c.do(ctx, http.MethodPatch, "/api/v1/pools/"+seg(created.ID), body, nil); err != nil {
-			resp.Diagnostics.AddError("Setting the pool's spill_after_seconds", err.Error())
+		after["spill_after_seconds"] = plan.SpillAfterSeconds.ValueInt64()
+	}
+	if !plan.QueueTTLSeconds.IsNull() {
+		after["queue_ttl_seconds"] = plan.QueueTTLSeconds.ValueInt64()
+	}
+	if len(after) > 0 {
+		if err := r.c.do(ctx, http.MethodPatch, "/api/v1/pools/"+seg(created.ID), after, nil); err != nil {
+			resp.Diagnostics.AddError("Setting how long the pool's work waits", err.Error())
 		}
 	}
 	r.finish(ctx, created.ID, &plan, &resp.State, &resp.Diagnostics)
@@ -252,6 +269,10 @@ func (r *poolResource) Update(ctx context.Context, req resource.UpdateRequest, r
 		} else {
 			patch["spill_after_seconds"] = plan.SpillAfterSeconds.ValueInt64()
 		}
+	}
+	if !plan.QueueTTLSeconds.Equal(state.QueueTTLSeconds) {
+		// A null pointer, for the default, is sent as null.
+		patch["queue_ttl_seconds"] = plan.QueueTTLSeconds.ValueInt64Pointer()
 	}
 	if !plan.JobCPUCores.Equal(state.JobCPUCores) || !plan.JobMemoryMB.Equal(state.JobMemoryMB) {
 		patch["job_needs"] = plan.jobNeeds()
