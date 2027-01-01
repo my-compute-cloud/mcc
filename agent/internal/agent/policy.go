@@ -25,8 +25,12 @@ func policyReport(p config.Policy, isolationOK bool) protocol.HostPolicy {
 			cache = "runner"
 		}
 	}
+	most := p.MaxVMs
+	if most == config.NoLimit {
+		most = -1
+	}
 	return protocol.HostPolicy{
-		MaxVms:            p.MaxVMs,
+		MaxVms:            most,
 		AllowedImages:     slices.Clone(p.AllowedImages),
 		ExcludedImages:    slices.Clone(p.ExcludedImages),
 		AllowedGithubUrls: slices.Clone(p.AllowedGitHubURLs),

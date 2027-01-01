@@ -369,11 +369,13 @@ ignored the report would only be refused.
 
 | Field | Default | Meaning |
 |---|---|---|
-| `max_vms` | 2 | Concurrent VMs of any kind. Of those, at most two can be macOS guests, which is Apple's rule; Linux guests are limited only by this number. |
+| `max_vms` | 2 | Concurrent VMs of any kind. Of those, at most two can be macOS guests, which is Apple's rule; Linux guests are limited only by this number. With `vm_admit` `compute`, no limit unless set. |
+| `vm_admit` | `slots` | `slots` takes up to `max_vms` VMs, whatever each does. `compute` takes VMs while the machine has the memory and CPU for them, so that large and small ones share it; see [VMs by the compute they need](#vms-by-the-compute-they-need) |
+| `keep_room_for_vms` | 1 | With `vm_admit` `compute`: how many VMs of the host's own size work on the host itself always leaves room for |
 | `allowed_images` | any image of the account | Glob patterns on image sources, for example `ghcr.io/cirruslabs/*`. A trailing `*` matches the rest of the source. A source that names something on the host itself, a Tart VM by its name or an image directory by its path, runs only when a pattern here matches it; the agent's own VMs (`mcc-…`) and anything under `cache_dir` are never images. |
 | `excluded_images` | none | Patterns of the same kind for images this host never runs, even ones `allowed_images` matches |
 | `allowed_github_urls` | any | Repository or organization URLs a runner may register with; read from the just-in-time config. An entry ending in `/*`, such as `https://github.com/you/*`, takes every repository of that account, and the account itself |
-| `cpus`, `memory_mb` | an equal share | Per VM. By default the host divided by `max_vms`, and never more than half. |
+| `cpus`, `memory_mb` | an equal share | Per VM. By default the host divided by `max_vms`, and never more than half; where nothing limits the VMs, 4 CPUs and 8192 MB, or half of a smaller host. A pool may ask for [another size](operations.md#the-size-of-a-pools-vms). |
 | `active_hours` | always | Local time window such as `22:00-07:00`; outside it the host reports no capacity |
 | `stay_awake` | true | Holds `caffeinate -i` while any VM runs. Mac hosts only. |
 | `isolate_network` | true | Internet-only VM networking through Tart's Softnet, when available. Not available on Linux hosts yet. |
@@ -405,8 +407,8 @@ ignored the report would only be refused.
 Edit the policy file and save it; nothing needs restarting. The agent looks at its policy
 files every five seconds, and when one changes it reads them again:
 
-- Most of the policy takes effect at once: how many VMs and how big (`max_vms`, `cpus`,
-  `memory_mb`, `disk_gb`), which images, repositories, workloads and tasks it takes,
+- Most of the policy takes effect at once: how many VMs and how big (`max_vms`, `vm_admit`,
+  `keep_room_for_vms`, `cpus`, `memory_mb`, `disk_gb`), which images, repositories, workloads and tasks it takes,
   `active_hours`, `host_tasks.max`, `admit`, `cpu_overcommit` and `memory_reserve_mb`, `warm_vms`, network isolation, disk and retention
   settings, `log_level`, and `tailnet` other than `tailscale`. Work already running keeps what it was started with; the next VM is
   made by the new policy. Each control plane is told the new policy and what the host will
@@ -1048,7 +1050,36 @@ it, and a run is never stopped for using more. The host takes a run when all of 
 A host with no work at all takes one run whatever it needs, unless memory is under pressure,
 so nothing is too large to run at all. The host measures itself every ten seconds and tells the
 control plane its room when that changes; it checks again when work arrives, and work it then has no
-room for goes back to the queue. `max_vms` and VMs are as they are without this.
+room for goes back to the queue. VMs are still counted by `max_vms` unless the host takes those by
+compute too (below).
+
+### VMs by the compute they need
+
+`max_vms` divides a host into equal parts, so a job that needs 16 GB has nowhere to run and one
+that needs 2 GB holds as much as any other. With `"vm_admit": "compute"` there is no such number:
+
+```json
+"vm_admit": "compute", "cpus": 6, "memory_mb": 12288
+```
+
+`cpus` and `memory_mb` are then the size of a VM whose pool does not say, and a
+[pool may say](operations.md#the-size-of-a-pools-vms) any other. The host boots a VM when:
+
+- **Memory, a hard limit.** All of the VM's memory fits in what the machine has available, less
+  `host_tasks.memory_reserve_mb` and less what the VMs and runs already here may still take. Swap is on
+  the VM's disk and is not counted.
+- **CPU, a soft one.** A VM is taken to use half its CPUs, or what it has used lately if that is
+  more. Together with the other work here, that is at most the machine's CPUs times
+  `host_tasks.cpu_overcommit`. Both settings may be given without `host_tasks.enabled`.
+- The system reports no memory pressure, `max_vms` allows it where you set one, and there are
+  at most two macOS guests.
+
+A host with no work takes one VM of any size up to all its CPUs and its memory less the reserve. Warm
+VMs are stopped when a job needs their room. Until a host says `compute`, it gives no VM larger than
+its own size: each slot is counted as that much.
+
+Work on the host itself draws on the same memory and CPUs. A task there may wait for its own CI, which
+needs a VM, so such work always leaves room for `keep_room_for_vms` of them. 0 lets it fill the host.
 
 ### Urgent runs
 

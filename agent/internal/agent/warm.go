@@ -307,7 +307,7 @@ func (w *warmPool) vmsOn(platform string) (on, all int) {
 
 // room says whether one more VM of a platform fits beside the jobs' VMs and the warm ones.
 // w.mu is held.
-func (w *warmPool) room(platform string, extra int) bool {
+func (w *warmPool) room(platform string, res executor.Resources, extra int) bool {
 	on, all := w.vmsOn(platform)
 	jobs := w.a.count(isVM)
 	jobsOn := w.a.count(func(as *assignment) bool { return !as.host && as.platform == platform })
@@ -315,15 +315,15 @@ func (w *warmPool) room(platform string, extra int) bool {
 		return false
 	}
 	lim := w.a.o.Executor.MaxVMs(protocol.ImageSpec{Platform: platform})
-	return lim <= 0 || jobsOn+on+extra <= lim
+	return (lim <= 0 || jobsOn+on+extra <= lim) && w.besideWarm(res, extra)
 }
 
 // makeRoom stops warm VMs until a job of a platform, already counted among the jobs, has a VM
 // to itself. It waits for each to be gone: the hypervisor counts it until then.
-func (w *warmPool) makeRoom(platform string) {
+func (w *warmPool) makeRoom(platform string, res executor.Resources) {
 	for {
 		w.mu.Lock()
-		if w.room(platform, 0) || len(w.vms) == 0 {
+		if w.room(platform, res, 0) || len(w.vms) == 0 {
 			w.mu.Unlock()
 			return
 		}
@@ -427,7 +427,7 @@ func (a *Agent) warmMax() int {
 	}
 	for _, p := range a.o.Executor.GuestPlatforms() {
 		if l.LateShares(protocol.ImageSpec{Platform: p}) {
-			return a.policy().WarmVMsMax()
+			return min(a.policy().WarmVMsMax(), a.usualVMs())
 		}
 	}
 	return 0
@@ -467,7 +467,7 @@ func (w *warmPool) refill() {
 		if t, ok := w.failed[k]; ok && time.Since(t) < warmRetry {
 			continue
 		}
-		for have[k] < d.n && w.room(guestPlatform(d.spec.image), 1) {
+		for have[k] < d.n && w.room(guestPlatform(d.spec.image), d.spec.res, 1) {
 			id := "warm-" + newID()[:12]
 			bctx, cancel := context.WithCancel(ctx)
 			vm := &warmVM{spec: d.spec, key: k, version: d.version, id: id, slot: filepath.Join(w.root, id), cancel: cancel, done: make(chan struct{})}
@@ -555,6 +555,7 @@ func (c *cloud) warmImages(ctx context.Context) []string {
 func (c *cloud) executeInSlot(ctx context.Context, as *assignment, m protocol.Start, lg *slog.Logger) (bool, string) {
 	w := c.a.warm
 	spec := c.vmSpec(m.Image)
+	spec.res = as.vm
 	started := time.Now()
 	as.tl.stage(stageStart)
 	var h executor.Handle
@@ -564,7 +565,7 @@ func (c *cloud) executeInSlot(ctx context.Context, as *assignment, m protocol.St
 		c.meter(as, c.o.Executor, h, true)
 		lg.Info("VM started", "vm", h.Name, "warm", true, "waited", time.Since(started).Round(time.Millisecond))
 	} else {
-		w.makeRoom(guestPlatform(m.Image))
+		w.makeRoom(guestPlatform(m.Image), spec.res)
 		slot = filepath.Join(w.root, m.AssignmentID)
 		var err error
 		h, err = w.start(ctx, spec, m.AssignmentID, slot)

@@ -473,8 +473,15 @@ func (t *Tart) Start(ctx context.Context, assignmentID string, image protocol.Im
 		set = append(set, "--memory", fmt.Sprint(opts.Resources.MemoryMB))
 	}
 	// The guest grows its volume to fill the disk when it boots. Tart refuses to shrink one.
-	if want := opts.Resources.DiskGB; want > 0 && want > t.diskGB(ctx, h.Name) {
-		set = append(set, "--disk-size", fmt.Sprint(want))
+	if want, swap := opts.Resources.DiskGB, opts.Resources.SwapGB(image.Platform); want > 0 || swap > 0 {
+		has := t.diskGB(ctx, h.Name)
+		want = max(want, has)
+		if has > 0 {
+			want += swap
+		}
+		if want > has {
+			set = append(set, "--disk-size", fmt.Sprint(want))
+		}
 	}
 	// A fresh MAC avoids DHCP lease clashes between clones of one base.
 	set = append(set, "--random-mac")
@@ -514,7 +521,7 @@ func (t *Tart) Start(ctx context.Context, assignmentID string, image protocol.Im
 	}
 	if image.Platform == "linux" {
 		opts.BeginStage("mount")
-		if err := t.linuxGuestSetup(ctx, h, len(names) > 0); err != nil {
+		if err := t.linuxGuestSetup(ctx, h, len(names) > 0, opts.Resources); err != nil {
 			_ = t.Stop(context.Background(), h)
 			return h, err
 		}
@@ -535,10 +542,10 @@ if command -v systemctl >/dev/null 2>&1; then
 fi
 `
 
-// linuxGuestSetup readies a Linux guest for work: no upgrades of its own while it works, and,
+// linuxGuestSetup readies a Linux guest for work: no upgrades of its own while it works, its swap, and,
 // when the host shares directories with it, those mounted.
-func (t *Tart) linuxGuestSetup(ctx context.Context, h executor.Handle, shares bool) error {
-	script := noAutoUpgradesScript
+func (t *Tart) linuxGuestSetup(ctx context.Context, h executor.Handle, shares bool, res executor.Resources) error {
+	script := noAutoUpgradesScript + executor.SwapScript(res)
 	if shares {
 		script += shareInodesScript(shareInodeLimit(hostVnodes())) + mountSharesScript
 	}

@@ -402,7 +402,14 @@ func contains(list []string, v string) bool {
 // describePolicy says in words what a policy lets the control plane ask of this host.
 func describePolicy(p config.Policy) []string {
 	var out []string
-	out = append(out, fmt.Sprintf("Up to %d VMs at once.", p.MaxVMs))
+	switch {
+	case p.MaxVMs == config.NoLimit:
+		out = append(out, "As many VMs as there is memory and CPU for.")
+	case p.VMsByCompute():
+		out = append(out, fmt.Sprintf("Up to %d VMs at once, while there is memory and CPU for them.", p.MaxVMs))
+	default:
+		out = append(out, fmt.Sprintf("Up to %d VMs at once.", p.MaxVMs))
+	}
 	images := "Any image of the account"
 	if len(p.AllowedImages) > 0 {
 		images = "Images matching: " + strings.Join(p.AllowedImages, ", ")

@@ -81,6 +81,14 @@ const (
 	IsolationHost Isolation = "host"
 )
 
+// VmSize: How big a VM is.
+type VmSize struct {
+	Cpus     int `json:"cpus"`
+	MemoryMb int `json:"memory_mb"`
+	// Swap a Linux guest is given, on disk added to it for that. Absent or 0 for none. A macOS guest sees to its own
+	SwapMb int `json:"swap_mb,omitempty"`
+}
+
 type PoolConfig struct {
 	Name  string `json:"name"`
 	Label string `json:"label"`
@@ -91,6 +99,7 @@ type PoolConfig struct {
 
 // HostPolicy: The policy a host is running under, as its owner set it: what the host accepts and how it runs it. The host enforces it whatever the control plane does; the control plane is told so that it does not send what would be refused, and so that the account can see it. Paths on the host and the commands of its tasks are not part of it.
 type HostPolicy struct {
+	// The most VMs at once; -1 where only what they need limits them
 	MaxVms int `json:"max_vms"`
 	// Patterns of image sources the host runs. Empty means any image of the account
 	AllowedImages []string `json:"allowed_images,omitempty"`
@@ -271,6 +280,12 @@ type Capacity struct {
 	Drained bool `json:"drained,omitempty"`
 	// True if this cloud may tell the host to drain, with a drain message. Draining is the whole machine's, so on a machine in several clouds only the first may. Absent or false otherwise, and from agents from before it
 	TakesDrain bool `json:"takes_drain,omitempty"`
+	// What a VM is given here when its start does not say
+	VmSize VmSize `json:"vm_size,omitzero"`
+	// The largest VM the host gives: one of vm_size where it counts slots, and about the whole machine where it takes VMs by compute
+	VmMax VmSize `json:"vm_max,omitzero"`
+	// Present only on a host that takes VMs by compute: what it has for one more. Memory that warm VMs hold is in it, since they are stopped to make room. slots_total is then how many VMs of vm_size the machine holds, and slots_free how many more of those there is room for now
+	VmRoom HostRoom `json:"vm_room,omitzero"`
 	// Present only on a host that takes work on the host itself by compute. host_slots_free is then how many runs of the usual size there is room for
 	Room HostRoom `json:"room,omitzero"`
 	// How many more small urgent runs this host takes on itself past its ordinary limits now: past its slots, a task's max_concurrent, its CPUs and the memory its owner keeps free, but not past the memory it has. Absent or 0 when it takes none, and from agents that do not know urgent runs
@@ -445,8 +460,10 @@ type Start struct {
 	AssignmentID string    `json:"assignment_id"`
 	Isolation    Isolation `json:"isolation,omitempty"`
 	// The VM's image. Absent when isolation is host
-	Image    ImageSpec `json:"image,omitzero"`
-	Workload Workload  `json:"workload"`
+	Image ImageSpec `json:"image,omitzero"`
+	// How big a VM to give the work, where its pool says. Absent for the host's own size
+	Size     VmSize   `json:"size,omitzero"`
+	Workload Workload `json:"workload"`
 	// Work that a task holding back an upgrade may be waiting for. Sent only to a host that says takes_awaited, which takes it although it drains. Absent otherwise
 	Awaited bool `json:"awaited,omitempty"`
 }

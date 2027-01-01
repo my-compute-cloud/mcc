@@ -308,10 +308,45 @@ type poolView struct {
 		// in all: every pool of the image shares them.
 		WarmVMs int `json:"warm_vms"`
 	} `json:"image"`
+	// VMSize is how big each of its VMs is; nil for the size each host gives.
+	VMSize  *vmSize        `json:"vm_size"`
 	Flagged *string        `json:"flagged_reason"`
 	Hosts   []poolHostView `json:"hosts"`
 	Queued  int            `json:"queued"`
 	Running int            `json:"running"`
+}
+
+type vmSize struct {
+	CPUs     int `json:"cpus"`
+	MemoryMB int `json:"memory_mb"`
+	SwapMB   int `json:"swap_mb,omitempty"`
+}
+
+func (s vmSize) String() string {
+	out := fmt.Sprintf("%d CPUs and %d MB", s.CPUs, s.MemoryMB)
+	if s.SwapMB > 0 {
+		out += fmt.Sprintf(" with %d MB of swap", s.SwapMB)
+	}
+	return out
+}
+
+// parseVMSize reads how big a pool's VMs are to be. swap may be empty, for none. Whether they are
+// in range is the control plane's to say.
+func parseVMSize(cpus, memory, swap string) (*vmSize, error) {
+	var s vmSize
+	var err error
+	if s.CPUs, err = strconv.Atoi(cpus); err != nil {
+		return nil, fmt.Errorf("say how many CPUs a VM has as a whole number, not %q", cpus)
+	}
+	if s.MemoryMB, err = strconv.Atoi(memory); err != nil {
+		return nil, fmt.Errorf("say how much memory a VM has as a whole number of MB, not %q", memory)
+	}
+	if swap != "" {
+		if s.SwapMB, err = strconv.Atoi(swap); err != nil {
+			return nil, fmt.Errorf("say how much swap a VM has as a whole number of MB, not %q", swap)
+		}
+	}
+	return &s, nil
 }
 
 type jobNeeds struct {
@@ -348,11 +383,14 @@ func (p poolView) runs() string {
 	if p.Image != nil && p.Image.WarmVMs > 0 {
 		runs += fmt.Sprintf(", %d of it warm", p.Image.WarmVMs)
 	}
+	if p.VMSize != nil {
+		runs += ", of " + p.VMSize.String()
+	}
 	return runs
 }
 
 func pool(args []string) error {
-	const usage = "mcc pool list | show POOL | create NAME --label LABEL (--image IMAGE | --isolation host) | rename POOL NAME | set-image POOL IMAGE | add-host POOL HOST | remove-host POOL HOST | set-priority POOL HOST N | set-spill POOL (SECONDS | never) | set-queue-ttl POOL (SECONDS | never | default) | set-job-needs POOL (CPUS MEMORY_MB | default) | set-private-only POOL (yes | no) | set-keeps-place POOL (yes | no) | clear-flag POOL | rm POOL"
+	const usage = "mcc pool list | show POOL | create NAME --label LABEL (--image IMAGE | --isolation host) | rename POOL NAME | set-image POOL IMAGE | add-host POOL HOST | remove-host POOL HOST | set-priority POOL HOST N | set-spill POOL (SECONDS | never) | set-queue-ttl POOL (SECONDS | never | default) | set-vm-size POOL (CPUS MEMORY_MB [SWAP_MB] | default) | set-job-needs POOL (CPUS MEMORY_MB | default) | set-private-only POOL (yes | no) | set-keeps-place POOL (yes | no) | clear-flag POOL | rm POOL"
 	if len(args) == 0 {
 		return errors.New("usage: " + usage)
 	}
@@ -360,6 +398,9 @@ func pool(args []string) error {
 	label := fs.String("label", "", "what workflows say in runs-on to use this pool")
 	img := fs.String("image", "", "the image its VMs boot from")
 	isolation := fs.String("isolation", "vm", "vm, or host to run its work on the host itself with no VM")
+	cpus := fs.String("cpus", "", "the CPUs each of its VMs has; otherwise as each host gives")
+	memory := fs.String("memory", "", "the memory in MB each of its VMs has")
+	swap := fs.String("swap", "", "the swap in MB each of its VMs has, for a Linux image")
 	jobCPUs := fs.String("job-cpus", "", "with --isolation host: the CPUs each GitHub job is expected to use on average")
 	jobMemory := fs.String("job-memory", "", "with --isolation host: the memory in MB each is expected to use at its peak")
 	privateOnly := fs.Bool("private-only", false, "with --isolation host: run only jobs of private repositories")
@@ -399,7 +440,7 @@ func pool(args []string) error {
 		return nil
 	case "create":
 		if len(k.args) != 1 || *label == "" || (*isolation != "host" && *img == "") {
-			return errors.New("usage: mcc pool create NAME --label LABEL (--image IMAGE | --isolation host [--job-cpus CPUS --job-memory MB] [--private-only])")
+			return errors.New("usage: mcc pool create NAME --label LABEL (--image IMAGE [--cpus CPUS --memory MB [--swap MB]] | --isolation host [--job-cpus CPUS --job-memory MB] [--private-only])")
 		}
 		if (*jobCPUs == "") != (*jobMemory == "") {
 			return errors.New("give --job-cpus and --job-memory together")
@@ -407,6 +448,16 @@ func pool(args []string) error {
 		body := map[string]any{"name": k.args[0], "label": *label, "isolation": *isolation}
 		if *isolation != "host" {
 			body["image_id"] = *img
+		}
+		if (*cpus == "") != (*memory == "") || (*swap != "" && *cpus == "") {
+			return errors.New("give --cpus and --memory together, and --swap only with them")
+		}
+		if *cpus != "" {
+			size, err := parseVMSize(*cpus, *memory, *swap)
+			if err != nil {
+				return err
+			}
+			body["vm_size"] = size
 		}
 		if *jobCPUs != "" {
 			needs, err := parseJobNeeds(*jobCPUs, *jobMemory)
@@ -500,6 +551,28 @@ func pool(args []string) error {
 			return err
 		}
 		return done("Tasks in %s %s.", k.args[0], waits(ttl))
+	case "set-vm-size":
+		const usage = "mcc pool set-vm-size POOL (CPUS MEMORY_MB [SWAP_MB] | default)"
+		var size *vmSize
+		if len(k.args) != 2 || k.args[1] != "default" {
+			if len(k.args) != 3 && len(k.args) != 4 {
+				return errors.New("usage: " + usage)
+			}
+			swap := ""
+			if len(k.args) == 4 {
+				swap = k.args[3]
+			}
+			if size, err = parseVMSize(k.args[1], k.args[2], swap); err != nil {
+				return err
+			}
+		}
+		if err := k.send(http.MethodPatch, "/api/v1/pools/"+seg(k.args[0]), map[string]*vmSize{"vm_size": size}, nil); err != nil {
+			return err
+		}
+		if size == nil {
+			return done("VMs of %s are as big as each host makes its VMs again.", k.args[0])
+		}
+		return done("Each new VM of %s has %s.", k.args[0], size)
 	case "set-job-needs":
 		const usage = "mcc pool set-job-needs POOL (CPUS MEMORY_MB | default)"
 		var needs *jobNeeds

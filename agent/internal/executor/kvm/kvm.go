@@ -444,11 +444,15 @@ func (k *KVM) boot(ctx context.Context, s bootSpec) error {
 			return errors.New("the VM did not accept the host's SSH key; was the image built for Linux hosts?")
 		}
 	}
-	if len(shares) == 0 {
+	script := executor.SwapScript(s.resources)
+	if len(shares) > 0 {
+		script += mountScript(shares)
+	}
+	if script == "" {
 		return nil
 	}
 	var out bytes.Buffer
-	code, err := k.Exec(ctx, executor.Handle{Name: s.name}, executor.Command{Script: mountScript(shares), Output: &out})
+	code, err := k.Exec(ctx, executor.Handle{Name: s.name}, executor.Command{Script: script, Output: &out})
 	if err != nil {
 		return err
 	}
@@ -594,8 +598,13 @@ func (k *KVM) Start(ctx context.Context, assignmentID string, image protocol.Ima
 	overlay := filepath.Join(dir, "disk.qcow2")
 	create := []string{"create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", filepath.Join(k.imagesDir(), base, "disk.qcow2"), overlay}
 	// The guest grows its volume to fill the disk when it boots. A disk cannot shrink.
-	if want := int64(opts.Resources.DiskGB) << 30; want > info.DiskBytes {
-		create = append(create, fmt.Sprintf("%dG", opts.Resources.DiskGB))
+	swap := int64(opts.Resources.SwapGB("linux")) << 30
+	if want := max(int64(opts.Resources.DiskGB)<<30, info.DiskBytes) + swap; want > info.DiskBytes {
+		size := fmt.Sprint(want)
+		if want%(1<<30) == 0 {
+			size = fmt.Sprintf("%dG", want>>30)
+		}
+		create = append(create, size)
 	}
 	opts.BeginStage("clone")
 	_, err = k.run(ctx, k.Tools.QEMUImg, create...)

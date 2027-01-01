@@ -384,6 +384,13 @@ func (c *cloud) policyCheck(m protocol.Start) (reason, code string) {
 	if lim := c.guestLimit(platform); lim > 0 && c.activeOn(platform) >= lim {
 		return fmt.Sprintf("this host already runs %d %s guests, the most allowed", lim, platform), codeRefusedCapacity
 	}
+	size := c.a.vmResources(m.Size)
+	if why := c.a.tooLarge(size); why != "" {
+		return why, codeRefusedPolicy
+	}
+	if why := c.a.noVMRoom(size); why != "" {
+		return why, codeRefusedCapacity
+	}
 	return "", ""
 }
 
@@ -805,7 +812,7 @@ func (c *cloud) handleStart(ctx context.Context, m protocol.Start) {
 	if reason, code := c.policyCheck(m); reason != "" {
 		c.a.admit.Unlock()
 		c.log.Warn("refusing start", "assignment", m.AssignmentID, "reason", reason)
-		if code == codeRefusedCapacity && (c.byCompute() || m.Workload.Urgent) {
+		if code == codeRefusedCapacity && (c.byCompute() || c.a.vmsByCompute() || m.Workload.Urgent) {
 			// The control plane sent it by an older reading, and is about to place it again.
 			c.sendCapacity()
 		}
@@ -821,6 +828,7 @@ func (c *cloud) handleStart(ctx context.Context, m protocol.Start) {
 		as.urgent = c.smallUrgent(m.Workload)
 	} else {
 		as.platform = guestPlatform(m.Image)
+		as.vm = c.a.vmResources(m.Size)
 		as.script = m.Workload.Kind == workloadScript
 	}
 	if m.Workload.Kind == workloadTask {
@@ -842,7 +850,7 @@ func (c *cloud) handleStart(ctx context.Context, m protocol.Start) {
 	// What this cloud took, the others no longer have. Where room goes by compute, this cloud is
 	// told what is left too, and so it is after an urgent run: it cannot count that for itself.
 	for _, other := range c.a.clouds {
-		if other != c || c.byCompute() || as.urgent {
+		if other != c || c.byCompute() || c.a.vmsByCompute() || as.urgent {
 			other.sendCapacity()
 		}
 	}
@@ -985,7 +993,7 @@ func (c *cloud) execute(ctx context.Context, as *assignment, m protocol.Start, l
 		return c.executeInSlot(ctx, as, m, lg)
 	}
 	opts := executor.StartOptions{
-		Resources:      c.a.resources(),
+		Resources:      as.vm,
 		IsolateNetwork: c.policy().NetworkIsolation() && c.isolationOK,
 	}
 	opts.SharedDirs = map[string]executor.SharedDir{}
@@ -1053,7 +1061,7 @@ func (c *cloud) execute(ctx context.Context, as *assignment, m protocol.Start, l
 	// A warm VM holds no slot of its own, so this VM may need one stopped first, as a job given
 	// a slot does (executeInSlot): to stay within max_vms, and within Apple's two macOS guests.
 	if w := c.a.warm; w != nil {
-		w.makeRoom(guestPlatform(m.Image))
+		w.makeRoom(guestPlatform(m.Image), as.vm)
 	}
 	started := time.Now()
 	as.tl.stage(stageStart)

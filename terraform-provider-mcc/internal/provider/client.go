@@ -151,6 +151,11 @@ type poolJSON struct {
 		CPUCores float64 `json:"cpu_cores"`
 		MemoryMB int64   `json:"memory_mb"`
 	} `json:"job_needs"`
+	VMSize *struct {
+		CPUs     int64 `json:"cpus"`
+		MemoryMB int64 `json:"memory_mb"`
+		SwapMB   int64 `json:"swap_mb"`
+	} `json:"vm_size"`
 	PrivateReposOnly bool `json:"private_repos_only"`
 	KeepsPlace       bool `json:"keeps_place"`
 	Image            *struct {

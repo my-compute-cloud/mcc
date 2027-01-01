@@ -59,6 +59,16 @@
       "description": "Where work runs: in a virtual machine made for it, or directly on the host. Absent means vm.",
       "enum": ["vm", "host"]
     },
+    "VmSize": {
+      "type": "object",
+      "description": "How big a VM is.",
+      "properties": {
+        "cpus": { "type": "integer" },
+        "memory_mb": { "type": "integer" },
+        "swap_mb": { "type": "integer", "description": "Swap a Linux guest is given, on disk added to it for that. Absent or 0 for none. A macOS guest sees to its own" }
+      },
+      "required": ["cpus", "memory_mb"]
+    },
     "PoolConfig": {
       "type": "object",
       "properties": {
@@ -73,7 +83,7 @@
       "type": "object",
       "description": "The policy a host is running under, as its owner set it: what the host accepts and how it runs it. The host enforces it whatever the control plane does; the control plane is told so that it does not send what would be refused, and so that the account can see it. Paths on the host and the commands of its tasks are not part of it.",
       "properties": {
-        "max_vms": { "type": "integer" },
+        "max_vms": { "type": "integer", "description": "The most VMs at once; -1 where only what they need limits them" },
         "allowed_images": { "type": "array", "items": { "type": "string" }, "description": "Patterns of image sources the host runs. Empty means any image of the account" },
         "excluded_images": { "type": "array", "items": { "type": "string" }, "description": "Patterns of image sources the host never runs" },
         "allowed_github_urls": { "type": "array", "items": { "type": "string" }, "description": "Repositories or organizations runners may register with. An entry ending in /* takes every repository of that account. Empty means any" },
@@ -224,6 +234,9 @@
         "draining": { "type": "string", "description": "Why this host takes no new work although it could: \"upgrade\" while a newer agent waits for it to be idle, \"owner\" when its owner asked, on the host or through the control plane, \"disk\" while a volume it keeps VMs or caches on is nearly full. Absent or empty otherwise" },
         "drained": { "type": "boolean", "description": "True while this host drains and has nothing in hand for any cloud: no work, no status still to deliver and no image being fetched. Switching it off then loses nothing. Absent or false otherwise, and from agents from before it" },
         "takes_drain": { "type": "boolean", "description": "True if this cloud may tell the host to drain, with a drain message. Draining is the whole machine's, so on a machine in several clouds only the first may. Absent or false otherwise, and from agents from before it" },
+        "vm_size": { "$ref": "#/$defs/VmSize", "description": "What a VM is given here when its start does not say" },
+        "vm_max": { "$ref": "#/$defs/VmSize", "description": "The largest VM the host gives: one of vm_size where it counts slots, and about the whole machine where it takes VMs by compute" },
+        "vm_room": { "$ref": "#/$defs/HostRoom", "description": "Present only on a host that takes VMs by compute: what it has for one more. Memory that warm VMs hold is in it, since they are stopped to make room. slots_total is then how many VMs of vm_size the machine holds, and slots_free how many more of those there is room for now" },
         "room": { "$ref": "#/$defs/HostRoom", "description": "Present only on a host that takes work on the host itself by compute. host_slots_free is then how many runs of the usual size there is room for" },
         "urgent_free": { "type": "integer", "description": "How many more small urgent runs this host takes on itself past its ordinary limits now: past its slots, a task's max_concurrent, its CPUs and the memory its owner keeps free, but not past the memory it has. Absent or 0 when it takes none, and from agents that do not know urgent runs" },
         "output_address": { "type": "string", "description": "host:port where this host gives a task's output to a caller that shows the task's secret. Absent unless its owner turned that on" },
@@ -385,6 +398,7 @@
         "assignment_id": { "type": "string" },
         "isolation": { "$ref": "#/$defs/Isolation" },
         "image": { "$ref": "#/$defs/ImageSpec", "description": "The VM's image. Absent when isolation is host" },
+        "size": { "$ref": "#/$defs/VmSize", "description": "How big a VM to give the work, where its pool says. Absent for the host's own size" },
         "workload": { "$ref": "#/$defs/Workload" },
         "awaited": { "type": "boolean", "description": "Work that a task holding back an upgrade may be waiting for. Sent only to a host that says takes_awaited, which takes it although it drains. Absent otherwise" }
       },

@@ -5,6 +5,7 @@ package executor
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"time"
 
@@ -24,6 +25,31 @@ type Resources struct {
 	// DiskGB grows the machine's disk to this size. Zero, or a size below the image's, leaves
 	// the image's size: a disk can grow but not shrink.
 	DiskGB int
+	// SwapMB is swap to give a Linux guest, on disk added to what DiskGB says, so that it takes
+	// none of the work's. Zero gives none, and a macOS guest sees to its own.
+	SwapMB int
+}
+
+// SwapGB is the disk to add for the swap of a guest of a platform. Tart counts disk in GB of a
+// billion bytes, so that is what it is enough in.
+func (r Resources) SwapGB(platform string) int {
+	if platform != "linux" || r.SwapMB <= 0 {
+		return 0
+	}
+	return int((int64(r.SwapMB)<<20 + 999_999_999) / 1_000_000_000)
+}
+
+// SwapScript gives a Linux guest its swap, or is empty when it is to have none. A guest that
+// cannot have it does its work without.
+func SwapScript(r Resources) string {
+	if r.SwapMB <= 0 {
+		return ""
+	}
+	return fmt.Sprintf(`if [ ! -e /mcc-swap ]; then
+  { sudo -n fallocate -l %dM /mcc-swap && sudo -n chmod 600 /mcc-swap && sudo -n mkswap /mcc-swap && sudo -n swapon /mcc-swap; } >/dev/null 2>&1 ||
+    { echo "mcc: this VM could not be given its swap" >&2; sudo -n rm -f /mcc-swap; }
+fi
+`, r.SwapMB)
 }
 
 // Machine is what a piece of work was given: the system its machine runs, and its CPUs and

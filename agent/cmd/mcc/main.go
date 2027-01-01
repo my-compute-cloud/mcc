@@ -748,6 +748,16 @@ func runnerArch() string {
 func resources(p config.Policy) executor.Resources {
 	r := executor.Resources{CPUs: p.CPUs, MemoryMB: p.MemoryMB, DiskGB: p.DiskGB}
 	share := max(2, p.MaxVMs)
+	if p.MaxVMs == config.NoLimit {
+		// Nothing says how many share the host, so a VM is of a usual size, and at most half.
+		if r.CPUs == 0 {
+			r.CPUs = max(1, min(4, runtime.NumCPU()/2))
+		}
+		if total := hostMemoryMB(); r.MemoryMB == 0 && total > 0 {
+			r.MemoryMB = min(8192, total/2)
+		}
+		return r
+	}
 	if r.CPUs == 0 {
 		r.CPUs = max(1, runtime.NumCPU()/share)
 	}

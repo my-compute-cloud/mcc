@@ -87,8 +87,18 @@ func writeFile(p string, b []byte, mode os.FileMode) error {
 // Policy is the host owner's local policy. The control plane cannot override it: a start that
 // breaks it is refused with a reason.
 type Policy struct {
-	// MaxVMs caps concurrent VMs. Apple's licence allows two macOS VMs per host.
+	// MaxVMs caps concurrent VMs. Apple's licence allows two macOS VMs per host. Left out of the
+	// file it is 2, or NoLimit with VMAdmit "compute".
 	MaxVMs int `json:"max_vms"`
+	// VMAdmit is how the host decides whether it has room for another VM: "slots" (the default)
+	// counts them, up to MaxVMs; "compute" goes by the memory and CPU the VM's size takes and the
+	// machine has to give, as HostTasks.Admit does for work on the host itself, with the same
+	// overcommit and reserve. Only such a host gives VMs larger than its own size.
+	VMAdmit string `json:"vm_admit"`
+	// KeepRoomForVMs is, where VMs and work on the host itself both go by compute, how many VMs
+	// of the host's own size such work always leaves room for. A task may wait for its own CI,
+	// which would never start on a host that tasks had filled. Nil means 1.
+	KeepRoomForVMs *int `json:"keep_room_for_vms"`
 	// AllowedImages are glob patterns (path.Match syntax, plus a trailing *) matched against
 	// image sources. Empty means any image of the account.
 	AllowedImages []string `json:"allowed_images"`
@@ -663,6 +673,20 @@ func (p Policy) MetalToolchainEnabled() bool {
 	return p.Xcode != "" && boolOr(p.XcodeMetalToolchain, true)
 }
 
+// VMsByCompute reports whether the host takes VMs by what they need and not by counting them.
+func (p Policy) VMsByCompute() bool { return p.VMAdmit == "compute" }
+
+// VMsKept is how many VMs work on the host itself always leaves room for.
+func (p Policy) VMsKept() int {
+	if !p.VMsByCompute() {
+		return 0
+	}
+	if p.KeepRoomForVMs == nil {
+		return 1
+	}
+	return *p.KeepRoomForVMs
+}
+
 // WarmVMsMax is the most warm VMs the owner allows: never more than max_vms.
 func (p Policy) WarmVMsMax() int {
 	if p.WarmVMs == nil {
@@ -698,6 +722,14 @@ func LoadPolicy(dir string) (Policy, error) {
 	if err := json.Unmarshal(b, &p); err != nil {
 		return p, fmt.Errorf("policy.json: %w", err)
 	}
+	if p.VMsByCompute() {
+		var said struct {
+			MaxVMs *int `json:"max_vms"`
+		}
+		if err := json.Unmarshal(b, &said); err == nil && said.MaxVMs == nil {
+			p.MaxVMs = NoLimit
+		}
+	}
 	return p, p.Validate()
 }
 
@@ -712,6 +744,12 @@ func (p Policy) Validate() error {
 	}
 	if p.MaxVMs < 0 {
 		return fmt.Errorf("policy: max_vms must not be negative")
+	}
+	if p.VMAdmit != "" && p.VMAdmit != "slots" && p.VMAdmit != "compute" {
+		return fmt.Errorf("policy: vm_admit must be slots or compute")
+	}
+	if n := p.KeepRoomForVMs; n != nil && (*n < 0 || !p.VMsByCompute()) {
+		return fmt.Errorf("policy: keep_room_for_vms must not be negative, and means nothing without \"vm_admit\": \"compute\"")
 	}
 	if p.LogLevel != "" && p.LogLevel != "info" && p.LogLevel != "debug" {
 		return fmt.Errorf("policy: log_level must be info or debug")
@@ -799,8 +837,8 @@ func (h HostTasks) validate(p Policy) error {
 	if h.CPUOvercommit < 0 || h.CPUOvercommit > 16 || h.MemoryReserveMB < 0 {
 		return fmt.Errorf("policy: host_tasks.cpu_overcommit must be from 0 to 16, and memory_reserve_mb must not be negative")
 	}
-	if h.Admit != "compute" && (h.CPUOvercommit != 0 || h.MemoryReserveMB != 0) {
-		return fmt.Errorf("policy: host_tasks.cpu_overcommit and memory_reserve_mb mean nothing without \"admit\": \"compute\"")
+	if h.Admit != "compute" && !p.VMsByCompute() && (h.CPUOvercommit != 0 || h.MemoryReserveMB != 0) {
+		return fmt.Errorf("policy: host_tasks.cpu_overcommit and memory_reserve_mb mean nothing without \"admit\": \"compute\" or \"vm_admit\": \"compute\"")
 	}
 	if h.Dir != "" && !filepath.IsAbs(h.Dir) {
 		return fmt.Errorf("policy: host_tasks.dir must be a full path")

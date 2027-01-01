@@ -41,6 +41,9 @@ type poolModel struct {
 	QueueTTLSeconds   types.Int64   `tfsdk:"queue_ttl_seconds"`
 	JobCPUCores       types.Float64 `tfsdk:"job_cpu_cores"`
 	JobMemoryMB       types.Int64   `tfsdk:"job_memory_mb"`
+	VMCPUs            types.Int64   `tfsdk:"vm_cpus"`
+	VMMemoryMB        types.Int64   `tfsdk:"vm_memory_mb"`
+	VMSwapMB          types.Int64   `tfsdk:"vm_swap_mb"`
 	PrivateReposOnly  types.Bool    `tfsdk:"private_repos_only"`
 	KeepsPlace        types.Bool    `tfsdk:"keeps_place"`
 }
@@ -51,6 +54,14 @@ func (m *poolModel) jobNeeds() any {
 		return nil
 	}
 	return map[string]any{"cpu_cores": m.JobCPUCores.ValueFloat64(), "memory_mb": m.JobMemoryMB.ValueInt64()}
+}
+
+// vmSize is the API's vm_size: how big each VM is, or nil for the size each host gives.
+func (m *poolModel) vmSize() any {
+	if m.VMCPUs.IsNull() || m.VMMemoryMB.IsNull() {
+		return nil
+	}
+	return map[string]any{"cpus": m.VMCPUs.ValueInt64(), "memory_mb": m.VMMemoryMB.ValueInt64(), "swap_mb": m.VMSwapMB.ValueInt64()}
 }
 
 func (r *poolResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -110,6 +121,22 @@ func (r *poolResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 				MarkdownDescription: "For a `host` pool: the memory in MB each GitHub job is expected to use at its peak.",
 				Validators:          []validator.Int64{int64validator.AtLeast(1), int64validator.AlsoRequires(path.MatchRoot("job_cpu_cores"))},
 			},
+			"vm_cpus": schema.Int64Attribute{
+				Optional: true,
+				MarkdownDescription: "For a `vm` pool: the CPUs each VM has. Set it with `vm_memory_mb`. Unset for the size each host gives. " +
+					"A host gives VMs larger than its own size only with `vm_admit` `compute` in its policy.",
+				Validators: []validator.Int64{int64validator.AtLeast(1), int64validator.AlsoRequires(path.MatchRoot("vm_memory_mb"))},
+			},
+			"vm_memory_mb": schema.Int64Attribute{
+				Optional:            true,
+				MarkdownDescription: "For a `vm` pool: the memory in MB each VM has, at least 1024.",
+				Validators:          []validator.Int64{int64validator.AtLeast(1024), int64validator.AlsoRequires(path.MatchRoot("vm_cpus"))},
+			},
+			"vm_swap_mb": schema.Int64Attribute{
+				Optional:            true,
+				MarkdownDescription: "For a `vm` pool with a Linux image: the swap in MB each VM has. Unset for none.",
+				Validators:          []validator.Int64{int64validator.AtLeast(1), int64validator.AlsoRequires(path.MatchRoot("vm_memory_mb"))},
+			},
 			"private_repos_only": schema.BoolAttribute{
 				Optional:            true,
 				Computed:            true,
@@ -140,6 +167,9 @@ func (r *poolResource) ValidateConfig(ctx context.Context, req resource.Validate
 	if m.Isolation.ValueString() == "host" {
 		if !m.ImageID.IsNull() {
 			resp.Diagnostics.AddAttributeError(path.Root("image_id"), "A host pool has no image", "Leave image_id out, or make the pool isolation = \"vm\".")
+		}
+		if !m.VMCPUs.IsNull() || !m.VMMemoryMB.IsNull() || !m.VMSwapMB.IsNull() {
+			resp.Diagnostics.AddError("A host pool has no VMs", "Leave out vm_cpus, vm_memory_mb and vm_swap_mb, or make the pool isolation = \"vm\".")
 		}
 		return
 	}
@@ -179,6 +209,13 @@ func (r *poolResource) read(ctx context.Context, id string, m *poolModel) (found
 	if p.JobNeeds != nil {
 		m.JobCPUCores, m.JobMemoryMB = types.Float64Value(p.JobNeeds.CPUCores), types.Int64Value(p.JobNeeds.MemoryMB)
 	}
+	m.VMCPUs, m.VMMemoryMB, m.VMSwapMB = types.Int64Null(), types.Int64Null(), types.Int64Null()
+	if s := p.VMSize; s != nil {
+		m.VMCPUs, m.VMMemoryMB = types.Int64Value(s.CPUs), types.Int64Value(s.MemoryMB)
+		if s.SwapMB > 0 {
+			m.VMSwapMB = types.Int64Value(s.SwapMB)
+		}
+	}
 	m.PrivateReposOnly = types.BoolValue(p.PrivateReposOnly)
 	m.KeepsPlace = types.BoolValue(p.KeepsPlace)
 	return true, diags
@@ -201,6 +238,9 @@ func (r *poolResource) Create(ctx context.Context, req resource.CreateRequest, r
 	// With the pool and not after it, so that it never takes a job these would have kept out.
 	if needs := plan.jobNeeds(); needs != nil {
 		body["job_needs"] = needs
+	}
+	if size := plan.vmSize(); size != nil {
+		body["vm_size"] = size
 	}
 	if plan.PrivateReposOnly.ValueBool() {
 		body["private_repos_only"] = true
@@ -276,6 +316,9 @@ func (r *poolResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	}
 	if !plan.JobCPUCores.Equal(state.JobCPUCores) || !plan.JobMemoryMB.Equal(state.JobMemoryMB) {
 		patch["job_needs"] = plan.jobNeeds()
+	}
+	if !plan.VMCPUs.Equal(state.VMCPUs) || !plan.VMMemoryMB.Equal(state.VMMemoryMB) || !plan.VMSwapMB.Equal(state.VMSwapMB) {
+		patch["vm_size"] = plan.vmSize()
 	}
 	if !plan.PrivateReposOnly.Equal(state.PrivateReposOnly) {
 		patch["private_repos_only"] = plan.PrivateReposOnly.ValueBool()

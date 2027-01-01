@@ -159,6 +159,8 @@ type assignment struct {
 	tl *timeline
 	// needs is what work on the host itself is expected to use (room.go).
 	needs config.Needs
+	// vm is what its VM is given, for work that runs in one.
+	vm executor.Resources
 	// urgent is true for a small urgent run on the host itself (room.go).
 	urgent bool
 	// meter measures what its work uses, once it has a machine and its executor can say.
@@ -241,6 +243,9 @@ type cloud struct {
 	roomTold   room
 	roomToldAt time.Time
 	urgentTold int
+	// vmRoomTold is the same of the room for VMs (vmroom.go).
+	vmRoomTold   room
+	vmRoomToldAt time.Time
 	// tailnet is held while the machine's tailscale is asked or changed, and guards
 	// tailnetTold: what this cloud was last told of it.
 	tailnet     sync.Mutex
@@ -915,6 +920,16 @@ func (c *cloud) sendCapacity() {
 	c.capacity.Lock()
 	defer c.capacity.Unlock()
 	total, free := c.slotsTotal(), c.freeSlots()
+	size := c.a.resources()
+	var vmRoom protocol.HostRoom
+	if c.a.vmsByCompute() {
+		r := c.a.vmRoom()
+		c.mu.Lock()
+		c.vmRoomTold, c.vmRoomToldAt = r, time.Now()
+		c.mu.Unlock()
+		vmRoom = c.vmRoomReport(r)
+		total, free = min(total, c.a.usualVMs()), min(free, r.fits(vmNeeds(size)))
+	}
 	c.mu.Lock()
 	ready := make([]string, 0, len(c.ready))
 	for name, ok := range c.ready {
@@ -942,13 +957,14 @@ func (c *cloud) sendCapacity() {
 			if hostFree > 0 || c.hostRoom() == 0 {
 				hostRoom = c.roomReport(r)
 			}
-			hostFree = min(hostFree, r.fits())
+			hostFree = min(hostFree, r.fits(config.DefaultNeeds))
 			hostTotal = max(1, c.count(onHost)+hostFree)
 		}
 	}
 	outputKey, outputKEMKey := c.outputKeys()
 	m := &protocol.Capacity{
 		Type: protocol.TypeCapacity, SlotsTotal: total, SlotsFree: free, ImagesReady: ready, Accepting: c.accepting(), Guests: guests,
+		VmSize: protocol.VmSize{Cpus: size.CPUs, MemoryMb: size.MemoryMB}, VmMax: c.a.vmMax(), VmRoom: vmRoom,
 		ImagesWarm:     c.warmImages(c.connCtxOr()),
 		HostSlotsTotal: hostTotal, HostSlotsFree: hostFree, Room: hostRoom, UrgentFree: urgentFree, Tasks: c.declaredTasks(),
 		OutputAddress: c.o.OutputAddress, OutputPin: c.o.OutputPin, OutputKey: outputKey, OutputKemKey: outputKEMKey,

@@ -310,6 +310,31 @@ func TestDiskIsNotShrunk(t *testing.T) {
 	}
 }
 
+func TestALinuxVMWithSwapGetsALargerDiskAndASwapFile(t *testing.T) {
+	tt, logf := stubTart(t)
+	ctx := context.Background()
+	for _, c := range []struct {
+		platform, want string
+		disk           bool
+	}{{"linux", "--disk-size 59", true}, {"darwin", "--disk-size", false}} {
+		img := protocol.ImageSpec{Name: c.platform, Source: "ghcr.io/x:" + c.platform, Platform: c.platform}
+		if err := tt.Prepare(ctx, img); err != nil {
+			t.Fatal(err)
+		}
+		before := len(calls(t, logf))
+		// The stub's VMs have 50 GB disks.
+		h, err := tt.Start(ctx, "swap-"+c.platform, img, executor.StartOptions{Resources: executor.Resources{CPUs: 8, MemoryMB: 16384, SwapMB: 8192}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = tt.Stop(ctx, h)
+		got := strings.Join(calls(t, logf)[before:], "\n")
+		if strings.Contains(got, c.want) != c.disk || strings.Contains(got, "swapon") != c.disk {
+			t.Errorf("%s: swap in the guest should be %v:\n%s", c.platform, c.disk, got)
+		}
+	}
+}
+
 func TestRefreshKeepsBaseWhenImageUnchanged(t *testing.T) {
 	tt, logf := stubTart(t)
 	ctx := context.Background()

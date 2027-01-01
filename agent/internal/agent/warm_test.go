@@ -35,6 +35,11 @@ type warmHost struct {
 // macOS guests do, with a shared runner and a job cache.
 func startWarmHost(t *testing.T, policy config.Policy) warmHost {
 	t.Helper()
+	return startWarmHostWith(t, policy, func(*Options) {})
+}
+
+func startWarmHostWith(t *testing.T, policy config.Policy, with func(*Options)) warmHost {
+	t.Helper()
 	f := fake.New()
 	f.Late = true
 	root := t.TempDir()
@@ -44,10 +49,11 @@ func startWarmHost(t *testing.T, policy config.Policy) warmHost {
 		o.Cache = jobs
 		o.Runner = oneRunner(runner)
 		o.SlotDir = filepath.Join(root, "cache", "slots")
+		with(o)
 	})
 	hello := <-cp.hellos
 	cp.next(isType("capacity"))
-	if want := policy.WarmVMsMax(); hello.Policy.WarmVms != want {
+	if want := min(policy.WarmVMsMax(), a.usualVMs()); hello.Policy.WarmVms != want {
 		t.Fatalf("the host said it keeps up to %d warm VMs, not %d", hello.Policy.WarmVms, want)
 	}
 	return warmHost{a: a, cp: cp, f: f, cacheRoot: filepath.Join(root, "cache")}
@@ -444,4 +450,21 @@ func TestAWarmVMOfTheOldSizeIsReplacedWhenTheOwnerChangesIt(t *testing.T) {
 		_, _, opts := w.f.Given(ids[len(ids)-1])
 		return opts.Resources == big
 	})
+}
+
+func TestAWarmVMGivesWayToAJobThatNeedsItsMemory(t *testing.T) {
+	p := scriptPolicy()
+	p.VMAdmit, p.MaxVMs = "compute", config.NoLimit
+	w := startWarmHostWith(t, p, func(o *Options) {
+		o.Resources = executor.Resources{CPUs: 4, MemoryMB: 8192}
+		o.machine = func() machineNow { return machineNow{cpus: 16, total: 32 * gib, available: 26 * gib} }
+	})
+	w.cp.send(linuxConfig(2))
+	waitFor(t, "two warm VMs", func() bool { return len(warmIDs(w.f)) == 2 && w.f.Running() == 2 })
+	// 18 GB to give, of which the warm VMs are to have 16: a job of 16 GB needs both gone.
+	w.cp.send(sized("large", 8, 16384, 0))
+	w.cp.next(status("large", "finished"))
+	if n, ok := w.f.RunningAtStart("large"); !ok || n != 0 {
+		t.Fatalf("the large VM started beside %d others (%v)", n, ok)
+	}
 }

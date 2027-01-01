@@ -84,8 +84,9 @@ type room struct {
 
 // roomFor works out the room left beside the work on the host itself and the VMs. A VM takes its
 // memory from the host only as its guest touches it, so what one was given and has not taken yet
-// is spoken for, whether it runs a job or is warm and waits for one. What its guest does with the
-// CPU is in the machine's reading, as is everything else that is not the agent's.
+// is spoken for, whether it runs a job or is warm and waits for one. Where VMs go by compute too,
+// a job's VM is expected to use CPUs as a run is; otherwise what its guest does with the CPU is in
+// the machine's reading, as is everything else that is not the agent's.
 func roomFor(m machineNow, h config.HostTasks, runs, vms []holding, idle bool) room {
 	reserve := int64(h.MemoryReserve(m.total))
 	memory := int64(m.available) - reserve
@@ -97,6 +98,10 @@ func roomFor(m machineNow, h config.HostTasks, runs, vms []holding, idle bool) r
 	}
 	for _, v := range vms {
 		memory -= v.growth()
+		if v.needs.CPUCores > 0 {
+			cores -= max(v.needs.CPUCores, v.cores)
+			other -= v.cores
+		}
 	}
 	return room{cores: cores - max(0, other), memory: memory, reserve: reserve, pressure: m.pressure, idle: idle}
 }
@@ -118,17 +123,20 @@ func (r room) refuses(n config.Needs) string {
 	return ""
 }
 
-// fits is how many runs of the usual size there is room for, for a control plane from before
-// room was reported, which counts slots.
-func (r room) fits() int {
-	n := config.DefaultNeeds
-	switch {
-	case r.short():
+// fits is how many of a usual size there is room for now, for those who count slots.
+func (r room) fits(n config.Needs) int {
+	if r.short() {
 		return 0
-	case r.memory < 0 || r.cores < 0:
-		return btoi(r.idle)
 	}
-	return max(btoi(r.idle), int(min(float64(r.memory>>20)/float64(n.MemoryMB), r.cores/n.CPUCores)))
+	return max(btoi(r.idle), r.holds(n))
+}
+
+// holds is how many of a size the room is enough for, whatever else there is to say.
+func (r room) holds(n config.Needs) int {
+	if r.memory < 0 || r.cores < 0 || n.MemoryMB <= 0 || n.CPUCores <= 0 {
+		return 0
+	}
+	return int(min(float64(r.memory>>20)/float64(n.MemoryMB), (r.cores+1e-9)/n.CPUCores))
 }
 
 func btoi(b bool) int {
@@ -138,11 +146,12 @@ func btoi(b bool) int {
 	return 0
 }
 
-// room is what the machine has to give now, whichever cloud asks.
-func (a *Agent) room() room {
+// holdings is what the work on the host itself and the jobs' VMs hold, whichever cloud they are
+// for, and how many CPUs the machine keeps busy.
+func (a *Agent) holdings() (runs, vms []holding, busy float64) {
 	a.mu.Lock()
-	var runs, vms []holding
-	size := a.resources().MemoryMB
+	defer a.mu.Unlock()
+	byCompute := a.vmsByCompute()
 	for _, c := range a.clouds {
 		for _, as := range c.assignments {
 			if isTerminal(as.state) {
@@ -156,27 +165,46 @@ func (a *Agent) room() room {
 				runs = append(runs, h)
 				continue
 			}
-			h.needs.MemoryMB = size
+			h.needs = vmNeeds(as.vm)
 			if as.machine.MemoryMb > 0 {
 				h.needs.MemoryMB = as.machine.MemoryMb
+			}
+			if !byCompute {
+				h.needs.CPUCores = 0
 			}
 			vms = append(vms, h)
 		}
 	}
-	busy := a.busy
-	a.mu.Unlock()
+	return runs, vms, a.busy
+}
+
+// machine is the machine as it is now.
+func (a *Agent) machine(busy float64) machineNow {
+	if a.o.machine != nil {
+		return a.o.machine()
+	}
+	mem := memory()
+	return machineNow{cpus: runtime.NumCPU(), total: mem.total, available: mem.available, pressure: mem.pressure, busy: busy}
+}
+
+// machineNow is the machine as it is now, for what does not depend on how busy it is.
+func (a *Agent) machineNow() machineNow { return a.machine(0) }
+
+// room is what the machine has to give one more run on the host itself, whichever cloud asks.
+func (a *Agent) room() room {
+	runs, vms, busy := a.holdings()
 	idle := len(runs)+len(vms) == 0
 	if a.warm != nil {
 		vms = append(vms, a.warm.holdings()...)
 	}
-	var m machineNow
-	if a.o.machine != nil {
-		m = a.o.machine()
-	} else {
-		mem := memory()
-		m = machineNow{cpus: runtime.NumCPU(), total: mem.total, available: mem.available, pressure: mem.pressure, busy: busy}
+	r := roomFor(a.machine(busy), a.policy().HostTasks, runs, vms, idle)
+	// VMs not there yet that such work leaves room for (vmroom.go).
+	if n := a.policy().VMsKept() - len(vms); n > 0 {
+		kept := vmNeeds(a.resources())
+		r.memory -= int64(n) * int64(kept.MemoryMB) << 20
+		r.cores -= float64(n) * kept.CPUCores
 	}
-	return roomFor(m, a.policy().HostTasks, runs, vms, idle)
+	return r
 }
 
 // holdings are the warm VMs, each with the memory it was given.
@@ -184,6 +212,10 @@ func (w *warmPool) holdings() []holding {
 	w.mu.Lock()
 	vms := append([]*warmVM{}, w.vms...)
 	w.mu.Unlock()
+	return w.holdingsOf(vms)
+}
+
+func (w *warmPool) holdingsOf(vms []*warmVM) []holding {
 	metered, _ := w.a.o.Executor.(executor.Metered)
 	var out []holding
 	for _, vm := range vms {
@@ -262,6 +294,19 @@ func (c *cloud) roomReport(r room) protocol.HostRoom {
 	if n := c.hostRoom(); c.hostSlots() != config.NoLimit || c.a.policy().HostTasks.Slots() != config.NoLimit {
 		free = n
 	}
+	return c.reportOf(r, free)
+}
+
+// vmRoomReport is the same of the room for VMs.
+func (c *cloud) vmRoomReport(r room) protocol.HostRoom {
+	free := -1
+	if c.slotsTotal() != config.NoLimit {
+		free = c.freeSlots()
+	}
+	return c.reportOf(r, free)
+}
+
+func (c *cloud) reportOf(r room, free int) protocol.HostRoom {
 	out := protocol.HostRoom{
 		CpuMilli: int(max(0, r.cores) * 1000), MemoryMb: int(max(0, r.memory) >> 20),
 		RunsFree: free, Idle: r.idle, Pressure: r.pressure, Counted: []string{},
@@ -298,13 +343,13 @@ func (a *Agent) measureLoop(ctx context.Context) {
 		for _, c := range a.clouds {
 			byCompute := c.byCompute()
 			for _, as := range c.metered() {
-				if as.host || byCompute {
+				if as.host || byCompute || a.vmsByCompute() {
 					c.measure(as)
 				}
 			}
 		}
 		for _, c := range a.clouds {
-			if c.hostSlots() > 0 && c.roomDrifted(a.room()) {
+			if (c.hostSlots() > 0 && c.roomDrifted(a.room())) || (a.vmsByCompute() && c.vmRoomDrifted(a.vmRoom())) {
 				c.sendCapacity()
 			}
 		}
@@ -366,6 +411,17 @@ func (c *cloud) roomDrifted(r room) bool {
 	if !byCompute {
 		return false
 	}
+	return r.drifted(was, since)
+}
+
+// vmRoomDrifted is the same of the room for VMs.
+func (c *cloud) vmRoomDrifted(r room) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return r.drifted(c.vmRoomTold, time.Since(c.vmRoomToldAt))
+}
+
+func (r room) drifted(was room, since time.Duration) bool {
 	if r.pressure != was.pressure || r.idle != was.idle {
 		return true
 	}
